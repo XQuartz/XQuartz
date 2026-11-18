@@ -173,6 +173,7 @@ export FOP=${BUILD_TOOLS_PREFIX_STD}/bin/fop
 export FOP_OPTS="-Xmx2048m -Djava.awt.headless=true"
 export GROFF=${BUILD_TOOLS_PREFIX_STD}/bin/groff
 export PS2PDF=${BUILD_TOOLS_PREFIX_STD}/bin/ps2pdf
+export PKG_CONFIG="${BUILD_TOOLS_PREFIX_STD}/bin/pkg-config --define-prefix"
 
 export PATH="${DESTDIR}${PREFIX}/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export PKG_CONFIG_PATH="${DESTDIR}${PREFIX}/share/pkgconfig:${DESTDIR}${PREFIX}/lib/pkgconfig"
