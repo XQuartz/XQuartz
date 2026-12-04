@@ -1,0 +1,41 @@
+From f385e83707b5fb9737a7413fcef658a65c5e7db6 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Thu, 3 Dec 2026 18:58:58 -0800
+Subject: [PATCH 1001/1003] gallivm: mangle the names of host symbols mapped
+ into ORC JITDylibs
+
+The object code refers to each external symbol by its linker name, which has a global prefix on some targets, such as
+'_' on MachO. The ORC global mapping defined the symbol under its IR name, so the lookup of _debug_printf failed on
+macOS.
+
+Use LLJIT::mangleAndIntern(), which applies the data layout's global prefix, as LLJIT::lookup() already does.
+
+Fixes: 6f02ec5ed18 ("llvmpipe: add an implementation with llvm orcjit")
+Assisted-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/gallium/auxiliary/gallivm/lp_bld_init_orc.cpp | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_init_orc.cpp b/src/gallium/auxiliary/gallivm/lp_bld_init_orc.cpp
+index 49742cb31cc..e0eb6aa54c0 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_init_orc.cpp
++++ b/src/gallium/auxiliary/gallivm/lp_bld_init_orc.cpp
+@@ -221,12 +221,11 @@ public:
+ #else
+       using llvm::JITEvaluatedSymbol;
+ #endif
+-      using llvm::orc::ExecutionSession;
+       using llvm::orc::JITDylib;
+       using llvm::orc::SymbolMap;
+       JITDylib* JD = ::unwrap(jd);
+-      auto& es = LPJit::get_instance()->lljit->getExecutionSession();
+-      auto name = es.intern(llvm::unwrap(sym)->getName());
++      /* The object refers to the linker name, e.g. with a '_' prefix on MachO. */
++      auto name = LPJit::get_instance()->lljit->mangleAndIntern(llvm::unwrap(sym)->getName());
+       SymbolMap map(1);
+ #if LLVM_VERSION_MAJOR >= 17
+       map[name] = ExecutorSymbolDef(ExecutorAddr::fromPtr(addr), JITSymbolFlags::Exported);
+-- 
+2.54.0 (Apple Git-156)
+

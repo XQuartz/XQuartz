@@ -1,0 +1,96 @@
+From 1defd5ea622755a902a4e69307239257f9509a53 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Thu, 3 Dec 2026 18:55:14 -0800
+Subject: [PATCH 1003/1003] gallivm: link ORC JIT code with RuntimeDyld on
+ macOS
+
+On MachO, LLJIT selects JITLink by default, and its InProcessMemoryManager maps code without MAP_JIT. A hardened
+process that has only com.apple.security.cs.allow-jit cannot run code from such pages.
+
+On macOS, give LLJIT an RTDyldObjectLinkingLayer that gets each memory manager from lp_get_default_memory_manager(),
+which maps code with MAP_JIT. RuntimeDyld finalizes each object on the thread that wrote it, because this LLJIT runs
+tasks on the calling thread and lookup_mutex serializes lookups.
+
+Link: https://github.com/XQuartz/XQuartz/issues/529
+Fixes: ea60532e251 ("llvmpipe: don't create a screen when the process is not allowed to JIT")
+Assisted-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ .../auxiliary/gallivm/lp_bld_init_orc.cpp     | 40 ++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_init_orc.cpp b/src/gallium/auxiliary/gallivm/lp_bld_init_orc.cpp
+index e0eb6aa54c0..0b7811f1e72 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_init_orc.cpp
++++ b/src/gallium/auxiliary/gallivm/lp_bld_init_orc.cpp
+@@ -37,6 +37,7 @@
+ #include <llvm/ADT/StringMap.h>
+ #include <llvm/ExecutionEngine/Orc/LLJIT.h>
+ #include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
++#include <llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h>
+ #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
+ #if LLVM_VERSION_MAJOR >= 18
+ #include "llvm/ExecutionEngine/Orc/Debugging/DebugInfoSupport.h"
+@@ -44,6 +45,7 @@
+ #include "llvm/ExecutionEngine/Orc/TargetProcess/JITLoaderPerf.h"
+ #endif
+ #include <llvm/ExecutionEngine/ObjectCache.h>
++#include <llvm/ExecutionEngine/RTDyldMemoryManager.h>
+ #include "llvm/ExecutionEngine/JITLink/JITLink.h"
+ #include <llvm/Target/TargetMachine.h>
+ #include <llvm/Support/TargetSelect.h>
+@@ -65,7 +67,24 @@
+ /* use ObjectLinkingLayer (JITLINK backend) */
+ #define USE_JITLINK
+ #endif
+-/* else use old RTDyldObjectLinkingLayer (RuntimeDyld backend) */
++/* else LLJIT selects its default linker, except on macOS (see below) */
++
++#if !defined(USE_JITLINK) && LP_USE_MAP_JIT
++/*
++ * lp_get_default_memory_manager() returns a new RTDyldMemoryManager that maps
++ * code with MAP_JIT.  RuntimeDyld owns it.
++ */
++static std::unique_ptr<llvm::RuntimeDyld::MemoryManager>
++create_map_jit_memory_manager(
++#if LLVM_VERSION_MAJOR >= 21
++   const llvm::MemoryBuffer &
++#endif
++)
++{
++   return std::unique_ptr<llvm::RuntimeDyld::MemoryManager>(
++      reinterpret_cast<llvm::RTDyldMemoryManager *>(lp_get_default_memory_manager()));
++}
++#endif
+ 
+ namespace {
+ 
+@@ -362,6 +381,25 @@ LPJit::LPJit() :jit_dylib_count(0) {
+                   ES, ExitOnErr(llvm::jitlink::InProcessMemoryManager::Create()));
+             })
+ #endif
++#elif LP_USE_MAP_JIT
++         /*
++          * On MachO, LLJIT selects JITLink by default, and JITLink maps code
++          * without MAP_JIT.  RuntimeDyld must finalize each object on the
++          * thread that wrote it.  This LLJIT sets no compile threads,
++          * ExecutionSession, or ExecutorProcessControl, so ORC runs tasks on
++          * the calling thread.  lookup_mutex serializes lookups.
++          */
++         .setObjectLinkingLayerCreator(
++#if LLVM_VERSION_MAJOR >= 23
++            [&](ExecutionSession &ES, llvm::jitlink::JITLinkMemoryManager &) {
++#elif LLVM_VERSION_MAJOR >= 21
++            [&](ExecutionSession &ES) {
++#else
++            [&](ExecutionSession &ES, const llvm::Triple &) {
++#endif
++               return std::make_unique<RTDyldObjectLinkingLayer>(
++                  ES, create_map_jit_memory_manager);
++            })
+ #else
+ #if LLVM_USE_INTEL_JITEVENTS
+          .RegisterJITEventListener(
+-- 
+2.54.0 (Apple Git-156)
+

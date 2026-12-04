@@ -1,0 +1,270 @@
+From 24e85f6f270a1baec900082fd072e67ebf9d6bdc Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Thu, 3 Dec 2026 14:12:07 -0800
+Subject: [PATCH 1002/1003] gallivm: allocate MCJIT code with MAP_JIT on macOS
+
+Under the hardened runtime, com.apple.security.cs.allow-jit permits executable memory only in MAP_JIT regions. The
+llvmpipe screen check assumes that gallivm uses such regions, but SectionMemoryManager made ordinary pages executable
+with mprotect().
+
+On macOS, give SectionMemoryManager a memory mapper that maps code with MAP_JIT whenever os_jit_allowed() is true,
+hardened or not. On arm64, enable JIT writes on the linking thread only from the first code allocation until
+finalizeMemory(). The write window nests, and it closes when a link fails, so the ORC JIT can use the same memory
+manager. On x86_64, mprotect() still removes write access from code.
+
+Link: https://github.com/XQuartz/XQuartz/issues/529
+Fixes: ea60532e251 ("llvmpipe: don't create a screen when the process is not allowed to JIT")
+Assisted-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/gallium/auxiliary/gallivm/lp_bld_misc.cpp | 189 ++++++++++++++++++
+ src/gallium/auxiliary/gallivm/lp_bld_misc.h   |  13 ++
+ 2 files changed, 202 insertions(+)
+
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp b/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
+index 9323fbc573f..0b2f592ee82 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
++++ b/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
+@@ -76,6 +76,9 @@
+ #endif
+ 
+ #include "c11/threads.h"
++#include "util/detect_arch.h"
++#include "util/detect_os.h"
++#include "util/os_misc.h"
+ #include "util/u_debug.h"
+ #include "util/u_cpu_detect.h"
+ #include "util/u_string.h"
+@@ -83,6 +86,13 @@
+ #include "lp_bld_misc.h"
+ #include "lp_bld_debug.h"
+ 
++#if LP_USE_MAP_JIT
++#include <errno.h>
++#include <pthread.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
+ static void lp_run_atexit_for_destructors(void);
+ 
+ namespace {
+@@ -670,12 +680,191 @@ lp_free_generated_code(struct lp_generated_code *code)
+    ShaderMemoryManager::freeGeneratedCode(code);
+ }
+ 
++#if LP_USE_MAP_JIT
++
++static size_t
++block_size(const llvm::sys::MemoryBlock &Block)
++{
++#if LLVM_VERSION_MAJOR >= 9
++   return Block.allocatedSize();
++#else
++   return Block.size();
++#endif
++}
++
++/*
++ * On arm64, MAP_JIT pages are writable or executable for each thread, never
++ * both.  x86_64 has no per-thread toggle.  There is no API to read the state,
++ * so this code cannot keep the state that another JIT on this thread sets.
++ */
++static void
++jit_write_protect(bool enable)
++{
++#if DETECT_ARCH_AARCH64
++   /*
++    * arm64 implies macOS 11.  The check only satisfies
++    * -Wunguarded-availability for older deployment targets.
++    */
++   if (__builtin_available(macOS 11.0, *)) {
++      if (os_jit_allowed())
++         pthread_jit_write_protect_np(enable);
++   }
++#endif
++}
++
++/*
++ * Under the hardened runtime, com.apple.security.cs.allow-jit permits
++ * executable memory only in MAP_JIT regions.  LLVM makes code executable with
++ * mprotect() on ordinary pages, and the kernel kills the process when it runs
++ * them.  os_jit_allowed() probes MAP_JIT, so use MAP_JIT exactly when it is true.
++ */
++class MapJITMemoryMapper : public llvm::SectionMemoryManager::MemoryMapper {
++   public:
++      llvm::sys::MemoryBlock
++      allocateMappedMemory(llvm::SectionMemoryManager::AllocationPurpose Purpose,
++                           size_t NumBytes,
++                           const llvm::sys::MemoryBlock *const NearBlock,
++                           unsigned Flags, std::error_code &EC) override {
++         if (Purpose != llvm::SectionMemoryManager::AllocationPurpose::Code ||
++             !os_jit_allowed())
++            return llvm::sys::Memory::allocateMappedMemory(NumBytes, NearBlock,
++                                                           Flags, EC);
++
++         const size_t PageSize = getpagesize();
++         const size_t Size = llvm::alignTo(NumBytes, PageSize);
++         void *Hint = NULL;
++
++         /* Allocate near the previous block, as LLVM does. */
++         if (NearBlock && NearBlock->base()) {
++            uintptr_t Start = (uintptr_t)NearBlock->base() +
++                              block_size(*NearBlock);
++            Hint = (void *)llvm::alignTo(Start, PageSize);
++         }
++
++         void *Addr = mmap(Hint, Size, PROT_READ | PROT_WRITE | PROT_EXEC,
++                           MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
++         if (Addr == MAP_FAILED) {
++            EC = std::error_code(errno, std::generic_category());
++            return llvm::sys::MemoryBlock();
++         }
++
++         EC = std::error_code();
++         return llvm::sys::MemoryBlock(Addr, Size);
++      }
++
++      std::error_code
++      protectMappedMemory(const llvm::sys::MemoryBlock &Block,
++                          unsigned Flags) override {
++#if DETECT_ARCH_AARCH64
++         /*
++          * The code group asks for MF_EXEC (before LLVM 12, read-only data
++          * did too).  On arm64 the per-thread JIT write protection controls
++          * MAP_JIT pages, so leave them RWX.  SectionMemoryManager relies on
++          * this call to flush the I-cache.
++          */
++         if ((Flags & llvm::sys::Memory::MF_EXEC) && os_jit_allowed()) {
++            llvm::sys::Memory::InvalidateInstructionCache(Block.base(),
++                                                          block_size(Block));
++            return std::error_code();
++         }
++#endif
++         return llvm::sys::Memory::protectMappedMemory(Block, Flags);
++      }
++
++      std::error_code
++      releaseMappedMemory(llvm::sys::MemoryBlock &Block) override {
++         return llvm::sys::Memory::releaseMappedMemory(Block);
++      }
++};
++
++/* Count of memory managers with an open write window on this thread. */
++static thread_local unsigned jit_write_depth;
++
++/*
++ * RuntimeDyld writes code and relocations on the calling thread between the
++ * first code allocation and finalizeMemory().  The JIT write state belongs to
++ * that thread, so both calls must run on it.  The depth count lets one link
++ * nest inside another.
++ */
++class MapJITSectionMemoryManager : public llvm::SectionMemoryManager {
++   bool Writing = false;
++   pthread_t Writer;
++
++   /* A link on two threads leaves one thread writable.  Stop at once. */
++   void checkWriter() {
++      if (!pthread_equal(Writer, pthread_self())) {
++         _debug_printf("JIT code is linked on two threads\n");
++         os_abort();
++      }
++   }
++
++   void beginWrite() {
++      if (Writing) {
++         checkWriter();
++         return;
++      }
++      Writing = true;
++      Writer = pthread_self();
++      if (jit_write_depth++ == 0)
++         jit_write_protect(false);
++   }
++
++   void endWrite() {
++      if (!Writing)
++         return;
++      checkWriter();
++      Writing = false;
++      if (--jit_write_depth == 0)
++         jit_write_protect(true);
++   }
++
++   static MapJITMemoryMapper *mapper() {
++      /* Never freed: memory managers that static destructors free still use it. */
++      static MapJITMemoryMapper *Mapper = new MapJITMemoryMapper();
++      return Mapper;
++   }
++
++   public:
++      MapJITSectionMemoryManager() : llvm::SectionMemoryManager(mapper()) {}
++
++      /* A failed link does not call finalizeMemory(). */
++      ~MapJITSectionMemoryManager() override {
++         endWrite();
++      }
++
++      /* A reserved block is not MAP_JIT memory.  Do not put code in it. */
++      bool needsToReserveAllocationSpace() override {
++         return false;
++      }
++
++      uint8_t *allocateCodeSection(uintptr_t Size, unsigned Alignment,
++                                   unsigned SectionID,
++                                   llvm::StringRef SectionName) override {
++         beginWrite();
++         return llvm::SectionMemoryManager::allocateCodeSection(Size, Alignment,
++                                                                SectionID,
++                                                                SectionName);
++      }
++
++      bool finalizeMemory(std::string *ErrMsg = NULL) override {
++         bool Ret = llvm::SectionMemoryManager::finalizeMemory(ErrMsg);
++         endWrite();
++         return Ret;
++      }
++};
++
++#endif /* LP_USE_MAP_JIT */
++
+ extern "C"
+ LLVMMCJITMemoryManagerRef
+ lp_get_default_memory_manager()
+ {
+    BaseMemoryManager *mm;
++#if LP_USE_MAP_JIT
++   mm = new MapJITSectionMemoryManager();
++#else
+    mm = new llvm::SectionMemoryManager();
++#endif
+    return reinterpret_cast<LLVMMCJITMemoryManagerRef>(mm);
+ }
+ 
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_misc.h b/src/gallium/auxiliary/gallivm/lp_bld_misc.h
+index 1b2db8de9dc..4403124ecbc 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_misc.h
++++ b/src/gallium/auxiliary/gallivm/lp_bld_misc.h
+@@ -35,6 +35,19 @@
+ #include <llvm-c/ExecutionEngine.h>
+ #include <llvm-c/Target.h>
+ 
++#include "util/detect_os.h"
++
++#if DETECT_OS_APPLE
++#include <TargetConditionals.h>
++#endif
++
++/* Under the hardened runtime, macOS runs JIT code only from MAP_JIT memory. */
++#if DETECT_OS_APPLE && TARGET_OS_OSX
++#define LP_USE_MAP_JIT 1
++#else
++#define LP_USE_MAP_JIT 0
++#endif
++
+ 
+ #ifdef __cplusplus
+ extern "C" {
+-- 
+2.54.0 (Apple Git-156)
+
