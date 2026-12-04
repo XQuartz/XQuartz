@@ -973,7 +973,7 @@ do_autotools_build src/xorg/lib/libxcb-wm LIB
 do_autotools_build src/xorg/lib/libXdmcp LIB
 do_autotools_build src/xorg/lib/libX11 LIB
 do_autotools_build src/xorg/lib/libXext LIB
-do_autotools_build src/xorg/lib/libAppleWM LIB
+do_meson_build src/xorg/lib/libAppleWM LIB
 do_autotools_build src/xorg/lib/libdmx LIB
 do_meson_build src/xorg/lib/libfontenc LIB
 do_meson_build src/xorg/lib/libxshmfence LIB
