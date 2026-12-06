@@ -1,0 +1,44 @@
+From 2b58a5d53fac54c52e49d4e51156a6d77bbb4d86 Mon Sep 17 00:00:00 2001
+From: Yasser Rathore <yasser.rathore@gmail.com>
+Date: Sun, 13 Sep 2026 15:54:20 +0000
+Subject: [PATCH] dix: Realize the sprite cursor on every screen in
+ InitializeSprite
+
+The root cursor is allocated before input devices exist, so RealizeCursorAllScreens cannot realize it. InitializeSprite
+now realizes the sprite cursor on every screen. A DDX that keeps per-screen cursor state, such as Xnest, then has that
+state when FreeCursor unrealizes the cursor on each screen, and when the pointer moves to a secondary screen.
+
+This completes 6ab311c92d03, which realized the cursor on the initial screen only.
+
+Fixes: https://github.com/XQuartz/XQuartz/issues/518
+
+Reviewed-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ dix/events.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/dix/events.c b/dix/events.c
+index 35bfc1b28..3ad4c6a2e 100644
+--- a/dix/events.c
++++ b/dix/events.c
+@@ -3362,7 +3362,16 @@ InitializeSprite(DeviceIntPtr pDev, WindowPtr pWin)
+     pSprite->current = pCursor;
+ 
+     if (pScreen) {
+-        (*pScreen->RealizeCursor) (pDev, pScreen, pSprite->current);
++        /*
++         * Prepare the cursor on every screen it may visit, then configure
++         * the sprite on its initial screen below.
++         */
++        for (int i = 0; i < screenInfo.numScreens; i++) {
++            ScreenPtr cursorScreen = screenInfo.screens[i];
++
++            (*cursorScreen->RealizeCursor) (pDev, cursorScreen,
++                                           pSprite->current);
++        }
+         (*pScreen->CursorLimits) (pDev, pScreen, pSprite->current,
+                                   &pSprite->hotLimits, &pSprite->physLimits);
+         pSprite->confined = FALSE;
+-- 
+2.54.0 (Apple Git-156)
+
