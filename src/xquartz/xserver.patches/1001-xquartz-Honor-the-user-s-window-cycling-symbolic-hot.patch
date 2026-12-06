@@ -1,0 +1,104 @@
+From f948ea91841fc455d8a07addafa3eafbb454f800 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Fri, 27 Nov 2026 22:45:51 -0800
+Subject: [PATCH] xquartz: Honor the user's window-cycling symbolic hotkeys
+
+XQuartz now reads the "Move focus to next window" and "Move focus to previous window" hotkeys (IDs 27 and 28) from
+com.apple.symbolichotkeys. A key event that matches an enabled hotkey sends AppleWMNextWindow or AppleWMPreviousWindow
+and does not go to X clients or AppKit.
+
+The Window menu items have a fixed key equivalent. It matched only the default key for the current layout. A hotkey that
+the user moved to another key did nothing.
+
+Fixes: https://github.com/XQuartz/XQuartz/issues/522
+
+Assisted-by: Claude:claude-sonnet-5-5
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ hw/xquartz/X11Application.m | 56 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 56 insertions(+)
+
+diff --git a/hw/xquartz/X11Application.m b/hw/xquartz/X11Application.m
+index 74de73554..1f0157831 100644
+--- a/hw/xquartz/X11Application.m
++++ b/hw/xquartz/X11Application.m
+@@ -243,6 +243,55 @@ - (void) became_key:(NSWindow *)win
+     [self activateX:NO];
+ }
+ 
++/* Symbolic hotkey IDs from com.apple.symbolichotkeys */
++#define SYMBOLIC_HOTKEY_NEXT_WINDOW 27
++#define SYMBOLIC_HOTKEY_PREVIOUS_WINDOW 28
++
++/* Return YES if the key event matches the user's "Move focus to next window" or "Move focus to the previous window"
++ * hotkey. The Window menu item has a fixed key equivalent, so it does not follow a custom hotkey.
++ */
++static BOOL
++window_cycle_hotkey(NSEvent *e, int *request)
++{
++    static NSUserDefaults *hotkeyDefaults;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        hotkeyDefaults = [[NSUserDefaults alloc] initWithSuiteName:@"com.apple.symbolichotkeys"];
++    });
++
++    NSDictionary * const hotkeys = [hotkeyDefaults dictionaryForKey:@"AppleSymbolicHotKeys"];
++    NSUInteger const mask = NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption |
++                            NSEventModifierFlagCommand;
++    NSUInteger const flags = e.modifierFlags & mask;
++    static const struct {
++        int id;
++        int request;
++    } cycle_hotkeys[] = {
++        { SYMBOLIC_HOTKEY_NEXT_WINDOW, AppleWMNextWindow },
++        { SYMBOLIC_HOTKEY_PREVIOUS_WINDOW, AppleWMPreviousWindow },
++    };
++
++    for (size_t i = 0; i < sizeof(cycle_hotkeys) / sizeof(cycle_hotkeys[0]); i++) {
++        NSDictionary * const hotkey = hotkeys[[NSString stringWithFormat:@"%d", cycle_hotkeys[i].id]];
++        if (![hotkey isKindOfClass:NSDictionary.class] || ![hotkey[@"enabled"] boolValue])
++            continue;
++
++        NSDictionary * const value = hotkey[@"value"];
++        NSArray * const parameters = [value isKindOfClass:NSDictionary.class] ? value[@"parameters"] : nil;
++        if (![parameters isKindOfClass:NSArray.class] || parameters.count < 3)
++            continue;
++
++        /* Parameters are: character code, virtual key code, modifier flags */
++        if ([parameters[1] unsignedIntegerValue] == e.keyCode &&
++            ([parameters[2] unsignedIntegerValue] & mask) == flags) {
++            *request = cycle_hotkeys[i].request;
++            return YES;
++        }
++    }
++
++    return NO;
++}
++
+ - (void) sendEvent:(NSEvent *)e
+ {
+     /* Don't try sending to X if we haven't initialized.  This can happen if AppKit takes over
+@@ -342,6 +391,7 @@ - (void) sendEvent:(NSEvent *)e
+         if (_x_active) {
+             static BOOL do_swallow = NO;
+             static int swallow_keycode;
++            int cycle_request;
+ 
+             if ([e type] == NSKeyDown) {
+                 /* Before that though, see if there are any global
+@@ -352,6 +402,12 @@ - (void) sendEvent:(NSEvent *)e
+                     swallow_keycode = [e keyCode];
+                     do_swallow = YES;
+                     for_x = NO;
++                } else if (XQuartzEnableKeyEquivalents && window_cycle_hotkey(e, &cycle_request)) {
++                    swallow_keycode = [e keyCode];
++                    do_swallow = YES;
++                    for_x = NO;
++                    for_appkit = NO;
++                    DarwinSendDDXEvent(kXquartzControllerNotify, 1, cycle_request);
+                 } else if (XQuartzEnableKeyEquivalents &&
+                          xp_is_symbolic_hotkey_event([e eventRef])) {
+                     swallow_keycode = [e keyCode];
+-- 
+2.54.0 (Apple Git-156)
+
