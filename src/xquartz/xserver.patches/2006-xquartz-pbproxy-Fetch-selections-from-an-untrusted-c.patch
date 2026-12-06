@@ -1,0 +1,215 @@
+From c99a6beae2a63e0c59da2b9cebccda7e8321db77 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Sat, 5 Dec 2026 20:26:51 -0800
+Subject: [PATCH 2006/2007] xquartz/pbproxy: Fetch selections from an untrusted
+ connection
+
+ssh -X gives a remote client an untrusted authorization. The SECURITY extension lets such a client write a property on,
+and send an event to, an untrusted window only, so a remote owner never answered pbproxy's trusted requestor window.
+
+Generate an untrusted authorization and open a second connection with it. pbproxy asks each owner on the trusted
+window first, and asks again on a requestor window on the untrusted connection only if the owner does not answer
+within 0.5 s, so that a local copy never passes through a window that untrusted clients can write to. To turn this off,
+set sync_pasteboard_from_untrusted_clients, which is on by default, to NO. A change to it starts a new session.
+
+Part-of: https://github.com/XQuartz/XQuartz/issues/142
+Part-of: https://github.com/XQuartz/XQuartz/issues/296
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ hw/xquartz/NSUserDefaults+XQuartzDefaults.h |  1 +
+ hw/xquartz/NSUserDefaults+XQuartzDefaults.m |  2 +
+ hw/xquartz/pbproxy/main.m                   | 68 ++++++++++++++++++++-
+ hw/xquartz/pbproxy/meson.build              |  4 +-
+ hw/xquartz/pbproxy/xpb-sync.m               | 12 ++++
+ 5 files changed, 83 insertions(+), 4 deletions(-)
+
+diff --git a/hw/xquartz/NSUserDefaults+XQuartzDefaults.h b/hw/xquartz/NSUserDefaults+XQuartzDefaults.h
+index 1ab1a7d92..3834a8a64 100644
+--- a/hw/xquartz/NSUserDefaults+XQuartzDefaults.h
++++ b/hw/xquartz/NSUserDefaults+XQuartzDefaults.h
+@@ -40,6 +40,7 @@ extern NSString * const XQuartzPrefKeySyncPasteboardToPrimary;
+ extern NSString * const XQuartzPrefKeySyncClipboardToPasteBoard;
+ extern NSString * const XQuartzPrefKeySyncPrimaryOnSelect;
+ extern NSString * const XQuartzPrefKeySyncPasteboardConcealed;
++extern NSString * const XQuartzPrefKeySyncPasteboardFromUntrustedClients;
+ 
+ @interface NSUserDefaults (XQuartzDefaults)
+ 
+diff --git a/hw/xquartz/NSUserDefaults+XQuartzDefaults.m b/hw/xquartz/NSUserDefaults+XQuartzDefaults.m
+index d6bb79235..7d247e4fb 100644
+--- a/hw/xquartz/NSUserDefaults+XQuartzDefaults.m
++++ b/hw/xquartz/NSUserDefaults+XQuartzDefaults.m
+@@ -42,6 +42,7 @@
+ NSString * const XQuartzPrefKeySyncClipboardToPasteBoard = @"sync_clipboard_to_pasteboard";
+ NSString * const XQuartzPrefKeySyncPrimaryOnSelect = @"sync_primary_on_select";
+ NSString * const XQuartzPrefKeySyncPasteboardConcealed = @"sync_pasteboard_concealed";
++NSString * const XQuartzPrefKeySyncPasteboardFromUntrustedClients = @"sync_pasteboard_from_untrusted_clients";
+ 
+ @implementation NSUserDefaults (XQuartzDefaults)
+ 
+@@ -135,6 +136,7 @@ + (NSUserDefaults *)xquartzDefaults
+             XQuartzPrefKeySyncClipboardToPasteBoard : @(YES),
+             XQuartzPrefKeySyncPrimaryOnSelect : @(NO),
+             XQuartzPrefKeySyncPasteboardConcealed : @(NO),
++            XQuartzPrefKeySyncPasteboardFromUntrustedClients : @(YES),
+         };
+ 
+         [defaults registerDefaults:defaultDefaultsDict];
+diff --git a/hw/xquartz/pbproxy/main.m b/hw/xquartz/pbproxy/main.m
+index c63ff9434..733607f65 100644
+--- a/hw/xquartz/pbproxy/main.m
++++ b/hw/xquartz/pbproxy/main.m
+@@ -31,6 +31,11 @@
+ #include "pbproxy.h"
+ #import "xpb-sync.h"
+ #import "xpb-x11.h"
++#import "NSUserDefaults+XQuartzDefaults.h"
++
++#define Cursor X_Cursor
++#include <X11/extensions/security.h>
++#undef Cursor
+ 
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -141,6 +146,53 @@
+     }
+ }
+ 
++/*
++ * Opens a second connection with an untrusted authorization. The SECURITY extension lets an untrusted (ssh -X) client
++ * write a property on, and send an event to, an untrusted window only. A requestor window on this connection lets such
++ * an owner answer pbproxy. Returns NULL if the server lacks SECURITY.
++ */
++static Display *
++open_untrusted_display(Display *trusted, XSecurityAuthorization *authId)
++{
++    XSecurityAuthorizationAttributes attributes = { 0 };
++    int major = 0, minor = 0;
++    Display *dpy;
++
++    if (!XSecurityQueryExtension(trusted, &major, &minor)) {
++        xpbproxy_log(OS_LOG_TYPE_DEFAULT, "the server lacks SECURITY; fetching selections as a trusted client");
++        return NULL;
++    }
++
++    Xauth *in = XSecurityAllocXauth();
++    if (!in)
++        return NULL;
++    in->name = "MIT-MAGIC-COOKIE-1";
++    in->name_length = (unsigned short)strlen(in->name);
++    attributes.trust_level = XSecurityClientUntrusted;
++
++    Xauth *out = XSecurityGenerateAuthorization(trusted, in, XSecurityTrustLevel, &attributes, authId);
++    XSecurityFreeXauth(in);
++    if (!out) {
++        xpbproxy_log(OS_LOG_TYPE_ERROR, "could not generate an untrusted authorization");
++        return NULL;
++    }
++
++    /* XSetAuthorization is process-wide. Only this thread opens displays, and it restores the default at once. */
++    XSetAuthorization(out->name, out->name_length, out->data, out->data_length);
++    dpy = XOpenDisplay(DisplayString(trusted));
++    XSetAuthorization(NULL, 0, NULL, 0);
++    XSecurityFreeXauth(out);
++    if (dpy)
++        XSetIOErrorExitHandler(dpy, setup_io_error_exit, NULL);
++
++    if (!dpy) {
++        xpbproxy_log(OS_LOG_TYPE_ERROR, "could not connect as an untrusted client");
++        XSecurityRevokeAuthorization(trusted, *authId);
++        *authId = 0;
++    }
++    return dpy;
++}
++
+ int
+ xpbproxy_run(void)
+ {
+@@ -155,6 +207,8 @@
+     for (;;) {
+         @autoreleasepool {
+             Display *dpy;
++            Display *untrustedDpy = NULL;
++            XSecurityAuthorization authId = 0;
+             dispatch_semaphore_t closed = dispatch_semaphore_create(0);
+             __block BOOL started = NO;
+             __block BOOL broke = NO;
+@@ -162,11 +216,21 @@
+             setup_connection_broke = NO;
+             dpy = open_display();
+ 
++            if ([NSUserDefaults.xquartzDefaults boolForKey:XQuartzPrefKeySyncPasteboardFromUntrustedClients])
++                untrustedDpy = open_untrusted_display(dpy, &authId);
++
+             dispatch_sync(xpb_queue, ^{
+                 XPBDisplay *trusted = [[XPBDisplay alloc] initWithDisplay:dpy queue:xpb_queue name:@"trusted"];
+-                XPBSync *sync = [[XPBSync alloc] initWithDisplay:trusted requestorDisplay:nil];
+-                broke = setup_connection_broke || trusted.closed;
++                XPBDisplay *untrusted = nil;
++                if (untrustedDpy)
++                    untrusted = [[XPBDisplay alloc] initWithDisplay:untrustedDpy queue:xpb_queue name:@"untrusted"];
++
++                XPBSync *sync = [[XPBSync alloc] initWithDisplay:trusted requestorDisplay:untrusted];
++                broke = setup_connection_broke || trusted.closed || untrusted.closed;
+                 if (!sync || broke) {
++                    if (authId && !broke)
++                        XSecurityRevokeAuthorization(dpy, authId);
++                    [untrusted close];
+                     [trusted close];
+                     return;
+                 }
+diff --git a/hw/xquartz/pbproxy/meson.build b/hw/xquartz/pbproxy/meson.build
+index af0b3a204..ac5415552 100644
+--- a/hw/xquartz/pbproxy/meson.build
++++ b/hw/xquartz/pbproxy/meson.build
+@@ -27,7 +27,7 @@ libxpbproxy_core = static_library('xpbproxy_core',
+      'xpb-sync.m'],
+     include_directories: ['..'],
+     dependencies: [applewmproto_dep, libapplewm_dep, cocoa, coreservices, dependency('xfixes'),
+-                   xpbproxy_x11_dep],
++                   dependency('xext'), xpbproxy_x11_dep],
+     objc_args: pbproxy_defs + ['-fobjc-arc'],
+ )
+ 
+@@ -37,7 +37,7 @@ libxpbproxy = static_library('xpbproxy',
+     link_whole: libxpbproxy_core,
+     # link_whole merges the objects but not their dependencies.
+     dependencies: [applewmproto_dep, libapplewm_dep, cocoa, coreservices, dependency('xfixes'),
+-                   xpbproxy_x11_dep],
++                   dependency('xext'), xpbproxy_x11_dep],
+     objc_args: pbproxy_defs,
+ )
+ 
+diff --git a/hw/xquartz/pbproxy/xpb-sync.m b/hw/xquartz/pbproxy/xpb-sync.m
+index 1f7306ca3..32e0fe747 100644
+--- a/hw/xquartz/pbproxy/xpb-sync.m
++++ b/hw/xquartz/pbproxy/xpb-sync.m
+@@ -152,6 +152,8 @@ @implementation XPBSync {
+     BOOL _started;
+     BOOL _closedHandlerCalled;
+     BOOL _managerPaused;
++    /* The value of sync_pasteboard_from_untrusted_clients when the session started. */
++    BOOL _untrustedRequested;
+     NSMutableDictionary<NSNumber *, XPBCapture *> *_captures;
+ 
+     Atom _CLIPBOARD, _PRIMARY, _MANAGER, _TARGETS, _COMPOUND_TEXT;
+@@ -360,6 +362,16 @@ - (void)reloadPreferences
+     prefs.pasteboard_to_clipboard = [defaults boolForKey:XQuartzPrefKeySyncPasteboardToClipboard];
+     prefs.allow_concealed = [defaults boolForKey:XQuartzPrefKeySyncPasteboardConcealed];
+     _prefs = prefs;
++
++    /* The untrusted connection exists only from the session start, so a change needs a new session. */
++    BOOL wantUntrusted = [defaults boolForKey:XQuartzPrefKeySyncPasteboardFromUntrustedClients];
++    if (!_started)
++        _untrustedRequested = wantUntrusted;
++    else if (wantUntrusted != _untrustedRequested) {
++        xpbproxy_log(OS_LOG_TYPE_DEFAULT, "sync_pasteboard_from_untrusted_clients changed; reconnecting");
++        [self connectionClosed];
++        return;
++    }
+     self.allowConcealed = prefs.allow_concealed;
+ 
+     if (!prefs.active || !prefs.pasteboard_to_clipboard) {
+-- 
+2.54.0 (Apple Git-156)
+

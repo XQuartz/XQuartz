@@ -1,0 +1,1552 @@
+From d01de46f71d9b809b3992e30ddd269e55286e632 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Sat, 5 Dec 2026 19:39:38 -0800
+Subject: [PATCH 2003/2007] xquartz/pbproxy: Add a selection requestor and
+ owner
+
+The old engine kept one global transfer state, used CurrentTime, and had no deadline, so one stalled owner or two
+overlapping transfers stopped sync. Add the X11 half of a replacement, which the switch to the new engine uses.
+
+Each conversion gets its own property, deadline, and INCR state, and the owner refuses requests older than its
+ownership. One dispatch queue drives the Xlib connections and drains Xlib's event queue after each block.
+
+Part-of: https://github.com/XQuartz/XQuartz/issues/142
+Part-of: https://github.com/XQuartz/XQuartz/issues/296
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ hw/xquartz/pbproxy/meson.build     |  10 +-
+ hw/xquartz/pbproxy/xpb-owner.h     |  80 ++++++
+ hw/xquartz/pbproxy/xpb-owner.m     | 371 ++++++++++++++++++++++++++
+ hw/xquartz/pbproxy/xpb-requestor.h |  90 +++++++
+ hw/xquartz/pbproxy/xpb-requestor.m | 407 +++++++++++++++++++++++++++++
+ hw/xquartz/pbproxy/xpb-x11.h       | 123 +++++++++
+ hw/xquartz/pbproxy/xpb-x11.m       | 383 +++++++++++++++++++++++++++
+ 7 files changed, 1462 insertions(+), 2 deletions(-)
+ create mode 100644 hw/xquartz/pbproxy/xpb-owner.h
+ create mode 100644 hw/xquartz/pbproxy/xpb-owner.m
+ create mode 100644 hw/xquartz/pbproxy/xpb-requestor.h
+ create mode 100644 hw/xquartz/pbproxy/xpb-requestor.m
+ create mode 100644 hw/xquartz/pbproxy/xpb-x11.h
+ create mode 100644 hw/xquartz/pbproxy/xpb-x11.m
+
+diff --git a/hw/xquartz/pbproxy/meson.build b/hw/xquartz/pbproxy/meson.build
+index 4cd08b8d6..c059fda89 100644
+--- a/hw/xquartz/pbproxy/meson.build
++++ b/hw/xquartz/pbproxy/meson.build
+@@ -10,15 +10,21 @@ endif
+ 
+ libapplewm_dep = dependency('applewm', version: '>=1.4')
+ 
++# XSetIOErrorExitHandler is new in libX11 1.7.
++xpbproxy_x11_dep = dependency('x11', version: '>=1.7.0')
++
+ cocoa = dependency('Cocoa', method: 'extraframework')
+ coreservices = dependency('CoreServices', method: 'extraframework')
+ 
+ # New pbproxy code uses ARC. NSUserDefaults+XQuartzDefaults.m does not, so it
+ # stays in the outer library.
+ libxpbproxy_core = static_library('xpbproxy_core',
+-    ['xpb-types.m'],
++    ['xpb-types.m',
++     'xpb-x11.m',
++     'xpb-requestor.m',
++     'xpb-owner.m'],
+     include_directories: ['..'],
+-    dependencies: [coreservices],
++    dependencies: [coreservices, xpbproxy_x11_dep],
+     objc_args: pbproxy_defs + ['-fobjc-arc'],
+ )
+ 
+diff --git a/hw/xquartz/pbproxy/xpb-owner.h b/hw/xquartz/pbproxy/xpb-owner.h
+new file mode 100644
+index 000000000..19172784c
+--- /dev/null
++++ b/hw/xquartz/pbproxy/xpb-owner.h
+@@ -0,0 +1,80 @@
++/* xpb-owner.h -- serves an X11 selection
++ *
++ * Copyright (c) 2026 Apple Inc. All rights reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person
++ * obtaining a copy of this software and associated documentation files
++ * (the "Software"), to deal in the Software without restriction,
++ * including without limitation the rights to use, copy, modify, merge,
++ * publish, distribute, sublicense, and/or sell copies of the Software,
++ * and to permit persons to whom the Software is furnished to do so,
++ * subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
++ * HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * Except as contained in this notice, the name(s) of the above
++ * copyright holders shall not be used in advertising or otherwise to
++ * promote the sale, use or other dealings in this Software without
++ * prior written authorization.
++ */
++
++#ifndef XPB_OWNER_H
++#define XPB_OWNER_H 1
++
++#import "xpb-x11.h"
++
++NS_ASSUME_NONNULL_BEGIN
++
++@class XPBOwner;
++
++/*
++ * Supplies the content of a selection. The completions can run on any thread. TARGETS, TIMESTAMP, and MULTIPLE are the
++ * owner's, so a source does not list them. A type name of nil means the target name.
++ */
++@protocol XPBOwnerSource <NSObject>
++- (void)owner:(XPBOwner *)owner targetsWithCompletion:(void (^)(NSArray<NSString *> *targets))completion;
++- (void)owner:(XPBOwner *)owner
++    dataForTarget:(NSString *)target
++       completion:(void (^)(NSData * _Nullable data, NSString * _Nullable type, int format))completion;
++@end
++
++/*
++ * Owns one selection on a shared window. Answers TARGETS, TIMESTAMP, and MULTIPLE itself, refuses requests older than
++ * its ownership (ICCCM 2.2), and sends data larger than one request with INCR.
++ */
++@interface XPBOwner : NSObject
++
++- (instancetype)initWithDisplay:(XPBDisplay *)display window:(Window)window selection:(Atom)selection;
++
++@property (nonatomic, readonly) Atom selection;
++@property (nonatomic, readonly, getter=isOwned) BOOL owned;
++@property (nonatomic, readonly) Time acquiredTime;
++@property (nonatomic, readonly, strong, nullable) id<XPBOwnerSource> source;
++
++/* Called on the queue when another client takes the selection. */
++@property (nonatomic, copy, nullable) dispatch_block_t lostHandler;
++
++/* Takes the selection at a server time. Returns NO if the server refused. */
++- (BOOL)acquireWithSource:(id<XPBOwnerSource>)source time:(Time)time;
++
++/* Gives the selection up, if this owner still has it. */
++- (void)relinquish;
++
++/* Returns YES if the event belongs to this owner. */
++- (BOOL)handleEvent:(XEvent *)event;
++
++@end
++
++NS_ASSUME_NONNULL_END
++
++#endif /* XPB_OWNER_H */
+diff --git a/hw/xquartz/pbproxy/xpb-owner.m b/hw/xquartz/pbproxy/xpb-owner.m
+new file mode 100644
+index 000000000..4fe2c0d96
+--- /dev/null
++++ b/hw/xquartz/pbproxy/xpb-owner.m
+@@ -0,0 +1,371 @@
++/* xpb-owner.m -- serves an X11 selection
++ *
++ * Copyright (c) 2026 Apple Inc. All rights reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person
++ * obtaining a copy of this software and associated documentation files
++ * (the "Software"), to deal in the Software without restriction,
++ * including without limitation the rights to use, copy, modify, merge,
++ * publish, distribute, sublicense, and/or sell copies of the Software,
++ * and to permit persons to whom the Software is furnished to do so,
++ * subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
++ * HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * Except as contained in this notice, the name(s) of the above
++ * copyright holders shall not be used in advertising or otherwise to
++ * promote the sale, use or other dealings in this Software without
++ * prior written authorization.
++ */
++
++#import "xpb-owner.h"
++#import "xpb-requestor.h"
++
++#include <X11/Xatom.h>
++
++/* The INCR chunk size. Small chunks keep each request short. */
++#define INCR_CHUNK_BYTES (256 * 1024)
++
++@interface XPBOutgoingIncr : NSObject
++@property (nonatomic) Window requestor;
++@property (nonatomic) Atom property;
++@property (nonatomic) Atom type;
++@property (nonatomic) int format;
++@property (nonatomic, strong) NSData *data;
++@property (nonatomic) NSUInteger offset;
++@property (nonatomic) BOOL sentEnd;
++@property (nonatomic, strong) dispatch_source_t timer;
++@end
++
++@implementation XPBOutgoingIncr
++@end
++
++@implementation XPBOwner {
++    XPBDisplay *_display;
++    Window _window;
++    /* Changes on each acquire, so that a late answer for an older ownership is refused. */
++    NSUInteger _generation;
++    NSMutableArray<XPBOutgoingIncr *> *_incrs;
++}
++
++- (instancetype)initWithDisplay:(XPBDisplay *)display window:(Window)window selection:(Atom)selection
++{
++    self = [super init];
++    if (!self)
++        return nil;
++
++    _display = display;
++    _window = window;
++    _selection = selection;
++    _incrs = [NSMutableArray array];
++    return self;
++}
++
++- (void)dealloc
++{
++    for (XPBOutgoingIncr *incr in _incrs)
++        dispatch_source_cancel(incr.timer);
++}
++
++- (BOOL)acquireWithSource:(id<XPBOwnerSource>)source time:(Time)time
++{
++    Display *dpy = _display.dpy;
++
++    XSetSelectionOwner(dpy, _selection, _window, time);
++    if (XGetSelectionOwner(dpy, _selection) != _window) {
++        xpbproxy_log(OS_LOG_TYPE_ERROR, "could not take ownership of %s",
++                     [_display nameOfAtom:_selection].UTF8String);
++        return NO;
++    }
++
++    _generation++;
++    _owned = YES;
++    _acquiredTime = time;
++    _source = source;
++    return YES;
++}
++
++- (void)relinquish
++{
++    if (!_owned)
++        return;
++
++    _owned = NO;
++    _source = nil;
++    _generation++;
++
++    /* The acquisition time makes the server ignore this request if a newer owner exists. */
++    XSetSelectionOwner(_display.dpy, _selection, None, _acquiredTime);
++}
++
++- (void)sendNotify:(XSelectionRequestEvent *)request property:(Atom)property
++{
++    XEvent reply = { 0 };
++
++    reply.xselection.type = SelectionNotify;
++    reply.xselection.display = _display.dpy;
++    reply.xselection.requestor = request->requestor;
++    reply.xselection.selection = request->selection;
++    reply.xselection.target = request->target;
++    reply.xselection.property = property;
++    reply.xselection.time = request->time;
++
++    /* ICCCM 2.2: an empty event mask, and no propagation. */
++    XSendEvent(_display.dpy, request->requestor, False, NoEventMask, &reply);
++}
++
++/* Writes a reply property, or starts INCR. Returns NO if the data cannot be sent. */
++- (BOOL)writeData:(NSData *)data type:(Atom)type format:(int)format to:(Window)requestor property:(Atom)property
++{
++    size_t unit = format == 32 ? sizeof(long) : format == 16 ? sizeof(short) : 1;
++    NSUInteger limit = MIN(_display.maxPropertyBytes, (NSUInteger)4 * 1024 * 1024);
++
++    if (data.length <= limit || format != 8) {
++        XChangeProperty(_display.dpy, requestor, property, type, format, PropModeReplace, data.bytes,
++                        (int)(data.length / unit));
++        return YES;
++    }
++
++    /* ICCCM 2.7.2: announce the size with an INCR property, then send chunks as the requestor deletes them. */
++    XPBOutgoingIncr *incr = [XPBOutgoingIncr new];
++    incr.requestor = requestor;
++    incr.property = property;
++    incr.type = type;
++    incr.format = format;
++    incr.data = data;
++
++    __weak XPBOwner *weakSelf = self;
++    __weak XPBOutgoingIncr *weakIncr = incr;
++    incr.timer = XPBMakeTimer(_display.queue, XPBTransferTimeout, ^{
++        XPBOwner *owner = weakSelf;
++        XPBOutgoingIncr *timedOut = weakIncr;
++        if (!owner || !timedOut)
++            return;
++        xpbproxy_log(OS_LOG_TYPE_DEFAULT, "INCR transfer to window 0x%lx timed out", timedOut.requestor);
++        [owner finishIncr:timedOut];
++        [owner->_display drain];
++    });
++    [_incrs addObject:incr];
++
++    [_display selectPropertyEventsOnWindow:requestor];
++    long size = (long)data.length;
++    XChangeProperty(_display.dpy, requestor, property, [_display atom:@"INCR"], 32, PropModeReplace,
++                    (unsigned char *)&size, 1);
++    return YES;
++}
++
++- (void)finishIncr:(XPBOutgoingIncr *)incr
++{
++    dispatch_source_cancel(incr.timer);
++    [_incrs removeObject:incr];
++    [_display deselectPropertyEventsOnWindow:incr.requestor];
++}
++
++- (BOOL)handleIncrPropertyNotify:(XPropertyEvent *)event
++{
++    if (event->state != PropertyDelete)
++        return NO;
++
++    for (XPBOutgoingIncr *incr in [_incrs copy]) {
++        if (incr.requestor != event->window || incr.property != event->atom)
++            continue;
++
++        if (incr.sentEnd) {
++            [self finishIncr:incr];
++            return YES;
++        }
++
++        NSUInteger length = MIN((NSUInteger)INCR_CHUNK_BYTES, incr.data.length - incr.offset);
++        XChangeProperty(_display.dpy, incr.requestor, incr.property, incr.type, 8, PropModeReplace,
++                        (const unsigned char *)incr.data.bytes + incr.offset, (int)length);
++        incr.offset += length;
++        /* The zero-length chunk after the last data chunk ends the transfer. */
++        incr.sentEnd = (length == 0);
++        XPBRearmTimer(incr.timer, XPBTransferTimeout);
++        return YES;
++    }
++    return NO;
++}
++
++/* Answers one target. Calls the completion on the queue with the property, or None on failure. */
++- (void)answerTarget:(Atom)target
++           requestor:(Window)requestor
++            property:(Atom)property
++          completion:(void (^)(Atom property))completion
++{
++    XPBDisplay *display = _display;
++    NSUInteger generation = _generation;
++    __weak XPBOwner *weakSelf = self;
++
++    if (target == [display atom:@"TIMESTAMP"]) {
++        long time = (long)_acquiredTime;
++        XChangeProperty(display.dpy, requestor, property, XA_INTEGER, 32, PropModeReplace,
++                        (unsigned char *)&time, 1);
++        completion(property);
++        return;
++    }
++
++    if (target == [display atom:@"TARGETS"]) {
++        [_source owner:self targetsWithCompletion:^(NSArray<NSString *> *names) {
++            [display perform:^{
++                XPBOwner *owner = weakSelf;
++                if (!owner || owner->_generation != generation) {
++                    completion(None);
++                    return;
++                }
++                NSMutableArray<NSNumber *> *atoms = [NSMutableArray array];
++                for (NSString *name in [@[ @"TARGETS", @"TIMESTAMP", @"MULTIPLE" ] arrayByAddingObjectsFromArray:names])
++                    [atoms addObject:@([display atom:name])];
++                NSData *data = XPBDataFromAtoms(atoms);
++                XChangeProperty(display.dpy, requestor, property, XA_ATOM, 32, PropModeReplace, data.bytes,
++                                (int)atoms.count);
++                completion(property);
++            }];
++        }];
++        return;
++    }
++
++    NSString *name = [display nameOfAtom:target];
++    if (!name) {
++        completion(None);
++        return;
++    }
++
++    [_source owner:self dataForTarget:name completion:^(NSData *data, NSString *type, int format) {
++        [display perform:^{
++            XPBOwner *owner = weakSelf;
++            if (!owner || owner->_generation != generation || !data) {
++                completion(None);
++                return;
++            }
++            Atom typeAtom = type ? [display atom:type] : target;
++            BOOL ok = [owner writeData:data type:typeAtom format:format ?: 8 to:requestor property:property];
++            completion(ok ? property : None);
++        }];
++    }];
++}
++
++/* ICCCM 2.6.2: MULTIPLE lists (target, property) pairs in the request property. */
++- (void)answerMultiple:(XSelectionRequestEvent *)request
++{
++    XPBDisplay *display = _display;
++    XSelectionRequestEvent saved = *request;
++    Atom type = None;
++    int format = 0;
++    unsigned long count = 0, remaining = 0;
++    unsigned char *raw = NULL;
++
++    if (request->property == None ||
++        XGetWindowProperty(display.dpy, request->requestor, request->property, 0, 1024, False, AnyPropertyType,
++                           &type, &format, &count, &remaining, &raw) != Success || format != 32 || count < 2) {
++        if (raw)
++            XFree(raw);
++        [self sendNotify:request property:None];
++        return;
++    }
++
++    NSMutableData *pairs = [NSMutableData dataWithBytes:raw length:count * sizeof(long)];
++    XFree(raw);
++
++    long *values = pairs.mutableBytes;
++    unsigned long npairs = count / 2;
++    __block unsigned long pending = npairs;
++    __weak XPBOwner *weakSelf = self;
++
++    for (unsigned long i = 0; i < npairs; i++) {
++        unsigned long index = i;
++        if ((Atom)values[2 * i + 1] == None) {
++            /* A pair needs a property. Mark it failed, as for a failed conversion. */
++            values[2 * i + 1] = None;
++            if (--pending == 0) {
++                XChangeProperty(display.dpy, request->requestor, request->property, type, 32, PropModeReplace,
++                                pairs.bytes, (int)(npairs * 2));
++                [self sendNotify:request property:request->property];
++            }
++            continue;
++        }
++        [self answerTarget:(Atom)values[2 * i]
++                 requestor:request->requestor
++                  property:(Atom)values[2 * i + 1]
++                completion:^(Atom property) {
++            XPBOwner *owner = weakSelf;
++            long *pairValues = pairs.mutableBytes;
++            if (property == None)
++                pairValues[2 * index + 1] = None;
++            if (--pending > 0 || !owner)
++                return;
++            XSelectionRequestEvent original = saved;
++            XChangeProperty(display.dpy, original.requestor, original.property, type, 32, PropModeReplace,
++                            pairs.bytes, (int)(npairs * 2));
++            [owner sendNotify:&original property:original.property];
++        }];
++    }
++}
++
++- (void)handleRequest:(XSelectionRequestEvent *)request
++{
++    /* ICCCM 2.2: refuse a request from before this ownership. */
++    /* An ownership taken at CurrentTime has no time to compare. */
++    if (!_owned || (request->time != CurrentTime && _acquiredTime != CurrentTime &&
++                    XPBTimeIsBefore(request->time, _acquiredTime))) {
++        [self sendNotify:request property:None];
++        return;
++    }
++
++    if (request->target == [_display atom:@"MULTIPLE"]) {
++        [self answerMultiple:request];
++        return;
++    }
++
++    /* An obsolete client sends None as the property. ICCCM 2.2 says to use the target. */
++    XSelectionRequestEvent saved = *request;
++    Atom property = request->property != None ? request->property : request->target;
++    __weak XPBOwner *weakSelf = self;
++
++    [self answerTarget:request->target requestor:request->requestor property:property completion:^(Atom result) {
++        XSelectionRequestEvent original = saved;
++        [weakSelf sendNotify:&original property:result];
++    }];
++}
++
++- (BOOL)handleEvent:(XEvent *)event
++{
++    switch (event->type) {
++    case SelectionRequest:
++        if (event->xselectionrequest.owner != _window || event->xselectionrequest.selection != _selection)
++            return NO;
++        [self handleRequest:&event->xselectionrequest];
++        return YES;
++
++    case SelectionClear:
++        if (event->xselectionclear.window != _window || event->xselectionclear.selection != _selection)
++            return NO;
++        /* A clear from before the current ownership is stale. */
++        if (_owned && (_acquiredTime == CurrentTime || !XPBTimeIsBefore(event->xselectionclear.time, _acquiredTime))) {
++            _owned = NO;
++            _source = nil;
++            _generation++;
++            if (_lostHandler)
++                _lostHandler();
++        }
++        return YES;
++
++    case PropertyNotify:
++        return [self handleIncrPropertyNotify:&event->xproperty];
++
++    default:
++        return NO;
++    }
++}
++
++@end
+diff --git a/hw/xquartz/pbproxy/xpb-requestor.h b/hw/xquartz/pbproxy/xpb-requestor.h
+new file mode 100644
+index 000000000..582d458c1
+--- /dev/null
++++ b/hw/xquartz/pbproxy/xpb-requestor.h
+@@ -0,0 +1,90 @@
++/* xpb-requestor.h -- fetches X11 selections
++ *
++ * Copyright (c) 2026 Apple Inc. All rights reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person
++ * obtaining a copy of this software and associated documentation files
++ * (the "Software"), to deal in the Software without restriction,
++ * including without limitation the rights to use, copy, modify, merge,
++ * publish, distribute, sublicense, and/or sell copies of the Software,
++ * and to permit persons to whom the Software is furnished to do so,
++ * subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
++ * HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * Except as contained in this notice, the name(s) of the above
++ * copyright holders shall not be used in advertising or otherwise to
++ * promote the sale, use or other dealings in this Software without
++ * prior written authorization.
++ */
++
++#ifndef XPB_REQUESTOR_H
++#define XPB_REQUESTOR_H 1
++
++#import "xpb-x11.h"
++
++NS_ASSUME_NONNULL_BEGIN
++
++/* The deadline for one conversion, and for each INCR chunk. */
++extern const double XPBTransferTimeout;
++
++/*
++ * Called on the queue. data is nil if the owner refused, did not answer in time, or sent more than the limit. Format 32
++ * data is an array of long.
++ */
++typedef void (^XPBConvertCompletion)(NSData * _Nullable data, Atom type, int format);
++
++/* As XPBConvertCompletion. timedOut is YES if the owner sent no reply at all before the deadline. */
++typedef void (^XPBConvertResult)(NSData * _Nullable data, Atom type, int format, BOOL timedOut);
++
++/*
++ * Converts selections into properties on its own window. Each conversion uses its own property and has its own deadline
++ * and INCR state, so concurrent conversions do not interfere. Requests for the same selection, target, and time share
++ * one conversion.
++ */
++@interface XPBRequestor : NSObject
++
++/* Creates the requestor window. Call on the display's queue. */
++- (nullable instancetype)initWithDisplay:(XPBDisplay *)display;
++
++@property (nonatomic, readonly) XPBDisplay *display;
++@property (nonatomic, readonly) Window window;
++
++/* Called on the queue if another client destroys the window. The requestor is unusable after that. */
++@property (nonatomic, copy, nullable) dispatch_block_t destroyedHandler;
++
++- (void)convertSelection:(Atom)selection
++                  target:(Atom)target
++                    time:(Time)time
++                 maxSize:(NSUInteger)maxSize
++              completion:(XPBConvertCompletion)completion;
++
++/* As above, with a deadline for the first reply other than XPBTransferTimeout. */
++- (void)convertSelection:(Atom)selection
++                  target:(Atom)target
++                    time:(Time)time
++                 maxSize:(NSUInteger)maxSize
++                 timeout:(double)timeout
++                  result:(XPBConvertResult)result;
++
++/* Returns YES if the event belongs to a conversion. */
++- (BOOL)handleEvent:(XEvent *)event;
++
++/* Fails every conversion in progress, and every later one. */
++- (void)cancelAll;
++
++@end
++
++NS_ASSUME_NONNULL_END
++
++#endif /* XPB_REQUESTOR_H */
+diff --git a/hw/xquartz/pbproxy/xpb-requestor.m b/hw/xquartz/pbproxy/xpb-requestor.m
+new file mode 100644
+index 000000000..eb6df280b
+--- /dev/null
++++ b/hw/xquartz/pbproxy/xpb-requestor.m
+@@ -0,0 +1,407 @@
++/* xpb-requestor.m -- fetches X11 selections
++ *
++ * Copyright (c) 2026 Apple Inc. All rights reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person
++ * obtaining a copy of this software and associated documentation files
++ * (the "Software"), to deal in the Software without restriction,
++ * including without limitation the rights to use, copy, modify, merge,
++ * publish, distribute, sublicense, and/or sell copies of the Software,
++ * and to permit persons to whom the Software is furnished to do so,
++ * subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
++ * HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * Except as contained in this notice, the name(s) of the above
++ * copyright holders shall not be used in advertising or otherwise to
++ * promote the sale, use or other dealings in this Software without
++ * prior written authorization.
++ */
++
++#import "xpb-requestor.h"
++
++const double XPBTransferTimeout = 5.0;
++
++/* Bounds the number of property atoms that pbproxy interns. Atoms are never freed. */
++#define MAX_TRANSFERS 64
++
++typedef NS_ENUM(NSInteger, XPBTransferState) {
++    XPBTransferWaitingForNotify,
++    XPBTransferIncr,
++};
++
++@interface XPBTransfer : NSObject
++@property (nonatomic) Atom selection;
++@property (nonatomic) Atom target;
++@property (nonatomic) Time time;
++@property (nonatomic) Atom property;
++@property (nonatomic) NSUInteger maxSize;
++@property (nonatomic) XPBTransferState state;
++@property (nonatomic) Atom type;
++@property (nonatomic) int format;
++@property (nonatomic, strong) NSMutableData *buffer;
++@property (nonatomic, strong) NSMutableArray<XPBConvertResult> *completions;
++@property (nonatomic, strong) dispatch_source_t timer;
++@end
++
++@implementation XPBTransfer
++@end
++
++@implementation XPBRequestor {
++    NSMutableArray<XPBTransfer *> *_transfers;
++    /* Free property atoms. */
++    NSMutableArray<NSNumber *> *_freeProperties;
++    /* Property -> the time it can be reused. An abandoned owner can still write to it until it gives up. */
++    NSMutableDictionary<NSNumber *, NSDate *> *_quarantine;
++    unsigned _propertyCount;
++    BOOL _cancelled;
++    Atom _incr;
++}
++
++- (instancetype)initWithDisplay:(XPBDisplay *)display
++{
++    Display *dpy = display.dpy;
++    XSetWindowAttributes attributes = { 0 };
++
++    self = [super init];
++    if (!self)
++        return nil;
++
++    _display = display;
++    _transfers = [NSMutableArray array];
++    _freeProperties = [NSMutableArray array];
++    _quarantine = [NSMutableDictionary dictionary];
++    _incr = [display atom:@"INCR"];
++
++    /* StructureNotifyMask reports a destroy: on an untrusted connection, any untrusted client can destroy it. */
++    attributes.event_mask = PropertyChangeMask | StructureNotifyMask;
++    _window = XCreateWindow(dpy, DefaultRootWindow(dpy), -10, -10, 1, 1, 0, CopyFromParent, InputOnly,
++                            CopyFromParent, CWEventMask, &attributes);
++
++    XStoreName(dpy, _window, "xpbproxy requestor");
++    return self;
++}
++
++- (void)dealloc
++{
++    for (XPBTransfer *transfer in _transfers) {
++        if (transfer.timer)
++            dispatch_source_cancel(transfer.timer);
++    }
++}
++
++- (Atom)takeProperty
++{
++    NSDate *now = [NSDate date];
++
++    for (NSNumber *property in [_quarantine copy]) {
++        if ([_quarantine[property] compare:now] != NSOrderedDescending) {
++            [_quarantine removeObjectForKey:property];
++            [_freeProperties addObject:property];
++        }
++    }
++
++    if (_freeProperties.count) {
++        Atom property = _freeProperties.firstObject.unsignedLongValue;
++        [_freeProperties removeObjectAtIndex:0];
++        return property;
++    }
++    if (_propertyCount < MAX_TRANSFERS) {
++        NSString *name = [NSString stringWithFormat:@"_XQUARTZ_PBPROXY_%u", _propertyCount++];
++        return [_display atom:name];
++    }
++
++    /* Every property is busy or quarantined. Reuse the quarantined one that waited longest. */
++    NSNumber *oldest = [_quarantine keysSortedByValueUsingSelector:@selector(compare:)].firstObject;
++    if (!oldest)
++        return None;
++    [_quarantine removeObjectForKey:oldest];
++    return oldest.unsignedLongValue;
++}
++
++- (void)convertSelection:(Atom)selection
++                  target:(Atom)target
++                    time:(Time)time
++                 maxSize:(NSUInteger)maxSize
++              completion:(XPBConvertCompletion)completion
++{
++    [self convertSelection:selection target:target time:time maxSize:maxSize timeout:XPBTransferTimeout
++                    result:^(NSData *data, Atom type, int format, BOOL timedOut) {
++        completion(data, type, format);
++    }];
++}
++
++- (void)convertSelection:(Atom)selection
++                  target:(Atom)target
++                    time:(Time)time
++                 maxSize:(NSUInteger)maxSize
++                 timeout:(double)timeout
++                  result:(XPBConvertResult)completion
++{
++    /* A closed connection cannot carry a conversion, and a cancelled requestor takes no new work. */
++    if (_display.closed || _cancelled) {
++        completion(nil, None, 0, NO);
++        return;
++    }
++
++    for (XPBTransfer *transfer in _transfers) {
++        if (transfer.selection == selection && transfer.target == target && transfer.time == time &&
++            transfer.maxSize >= maxSize) {
++            [transfer.completions addObject:[completion copy]];
++            return;
++        }
++    }
++
++    Atom property = [self takeProperty];
++    if (property == None) {
++        xpbproxy_log(OS_LOG_TYPE_ERROR, "too many selection transfers in progress");
++        completion(nil, None, 0, NO);
++        return;
++    }
++
++    XPBTransfer *transfer = [XPBTransfer new];
++    transfer.selection = selection;
++    transfer.target = target;
++    transfer.time = time;
++    transfer.property = property;
++    transfer.maxSize = maxSize;
++    transfer.state = XPBTransferWaitingForNotify;
++    transfer.completions = [NSMutableArray arrayWithObject:[completion copy]];
++
++    __weak XPBRequestor *weakSelf = self;
++    __weak XPBTransfer *weakTransfer = transfer;
++    transfer.timer = XPBMakeTimer(_display.queue, timeout, ^{
++        XPBRequestor *requestor = weakSelf;
++        XPBTransfer *timedOut = weakTransfer;
++        if (!requestor || !timedOut)
++            return;
++        xpbproxy_log(OS_LOG_TYPE_DEFAULT, "transfer of %s from %s timed out",
++                     [requestor.display nameOfAtom:timedOut.target].UTF8String,
++                     [requestor.display nameOfAtom:timedOut.selection].UTF8String);
++        /* An owner that started INCR answered, so a stall after that is not silence. */
++        BOOL silent = timedOut.state == XPBTransferWaitingForNotify;
++        [requestor finish:timedOut data:nil quarantine:YES timedOut:silent];
++        [requestor.display drain];
++    });
++
++    [_transfers addObject:transfer];
++
++    /* Delete a property that an earlier transfer left, so that it does not look like the reply. */
++    XDeleteProperty(_display.dpy, _window, property);
++    XConvertSelection(_display.dpy, selection, target, property, _window, time);
++
++    /* The caller can be draining another connection, which flushes only that one. */
++    XFlush(_display.dpy);
++}
++
++/* A quarantined property is not reused for a while: its owner can still write to it. */
++- (void)finish:(XPBTransfer *)transfer data:(NSData *)data quarantine:(BOOL)quarantine timedOut:(BOOL)timedOut
++{
++    if (![_transfers containsObject:transfer])
++        return;
++
++    [_transfers removeObject:transfer];
++    dispatch_source_cancel(transfer.timer);
++    transfer.timer = nil;
++
++    if (!_display.closed) {
++        XDeleteProperty(_display.dpy, _window, transfer.property);
++        XFlush(_display.dpy);
++    }
++
++    /* Owners give up on a stalled INCR transfer within a few transfer timeouts. */
++    if (quarantine)
++        _quarantine[@(transfer.property)] = [NSDate dateWithTimeIntervalSinceNow:4 * XPBTransferTimeout];
++    else
++        [_freeProperties insertObject:@(transfer.property) atIndex:0];
++
++    for (XPBConvertResult completion in transfer.completions)
++        completion(data, transfer.type, transfer.format, timedOut);
++}
++
++- (void)cancelAll
++{
++    _cancelled = YES;
++    for (XPBTransfer *transfer in [_transfers copy])
++        [self finish:transfer data:nil quarantine:YES timedOut:NO];
++}
++
++- (XPBTransfer *)transferForProperty:(Atom)property
++{
++    for (XPBTransfer *transfer in _transfers) {
++        if (transfer.property == property)
++            return transfer;
++    }
++    return nil;
++}
++
++/* Reads and deletes a property. Returns nil on an error. Format 32 data comes back from Xlib as an array of long. */
++- (NSData *)readProperty:(Atom)property type:(Atom *)type format:(int *)format limit:(NSUInteger)limit
++{
++    NSMutableData *data = [NSMutableData data];
++    long offset = 0;
++    unsigned long remaining = 0;
++
++    do {
++        unsigned char *chunk = NULL;
++        unsigned long count = 0;
++        size_t unit;
++
++        if (XGetWindowProperty(_display.dpy, _window, property, offset, 65536, False, AnyPropertyType,
++                               type, format, &count, &remaining, &chunk) != Success)
++            return nil;
++
++        /* ICCCM 2.4: a reply whose property is gone is a failure, not empty data. */
++        if (*type == None) {
++            if (chunk)
++                XFree(chunk);
++            return nil;
++        }
++
++        unit = *format == 32 ? sizeof(long) : *format == 16 ? sizeof(short) : 1;
++        if (chunk) {
++            [data appendBytes:chunk length:count * unit];
++            XFree(chunk);
++        }
++
++        /* The offset counts 32-bit units of the property, whatever the format. */
++        offset += (long)(count * (unsigned long)*format / 32);
++
++        if (data.length > limit)
++            return nil;
++    } while (remaining > 0);
++
++    XDeleteProperty(_display.dpy, _window, property);
++    return data;
++}
++
++- (void)handleNotify:(XSelectionEvent *)event
++{
++    XPBTransfer *transfer = nil;
++
++    if (event->property != None) {
++        transfer = [self transferForProperty:event->property];
++        /* Another client can write the reply property and send a SelectionNotify of its own. */
++        if (transfer && (transfer.selection != event->selection || transfer.target != event->target))
++            return;
++    }
++    else {
++        /* The owner refused. Match the oldest conversion of that selection and target. */
++        for (XPBTransfer *candidate in _transfers) {
++            if (candidate.state == XPBTransferWaitingForNotify && candidate.selection == event->selection &&
++                candidate.target == event->target) {
++                transfer = candidate;
++                break;
++            }
++        }
++    }
++
++    if (!transfer || transfer.state != XPBTransferWaitingForNotify)
++        return;
++
++    if (event->property == None) {
++        [self finish:transfer data:nil quarantine:NO timedOut:NO];
++        return;
++    }
++
++    Atom type = None;
++    int format = 0;
++    NSData *data = [self readProperty:transfer.property type:&type format:&format limit:transfer.maxSize];
++
++    transfer.type = type;
++    transfer.format = format;
++
++    if (!data) {
++        [self finish:transfer data:nil quarantine:NO timedOut:NO];
++        return;
++    }
++
++    if (type == _incr) {
++        /* The value is a lower bound on the size. Deleting the property started the transfer. */
++        unsigned long hint = data.length >= sizeof(long) ? (unsigned long)*(const long *)data.bytes : 0;
++        if (hint > transfer.maxSize) {
++            /* The owner keeps writing chunks to this property, so do not reuse it soon. */
++            [self finish:transfer data:nil quarantine:YES timedOut:NO];
++            return;
++        }
++        transfer.state = XPBTransferIncr;
++        transfer.buffer = [NSMutableData dataWithCapacity:hint];
++        XPBRearmTimer(transfer.timer, XPBTransferTimeout);
++        return;
++    }
++
++    [self finish:transfer data:data quarantine:NO timedOut:NO];
++}
++
++- (void)handlePropertyNotify:(XPropertyEvent *)event
++{
++    if (event->state != PropertyNewValue)
++        return;
++
++    XPBTransfer *transfer = [self transferForProperty:event->atom];
++    if (!transfer || transfer.state != XPBTransferIncr)
++        return;
++
++    Atom type = None;
++    int format = 0;
++    NSUInteger room = transfer.maxSize - transfer.buffer.length;
++    NSData *chunk = [self readProperty:transfer.property type:&type format:&format limit:room];
++
++    if (!chunk) {
++        [self finish:transfer data:nil quarantine:YES timedOut:NO];
++        return;
++    }
++
++    transfer.type = type;
++    transfer.format = format;
++
++    if (chunk.length == 0) {
++        /* A zero-length chunk ends an INCR transfer. */
++        [self finish:transfer data:transfer.buffer quarantine:NO timedOut:NO];
++        return;
++    }
++
++    [transfer.buffer appendData:chunk];
++    XPBRearmTimer(transfer.timer, XPBTransferTimeout);
++}
++
++- (BOOL)handleEvent:(XEvent *)event
++{
++    switch (event->type) {
++    case SelectionNotify:
++        if (event->xselection.requestor != _window)
++            return NO;
++        [self handleNotify:&event->xselection];
++        return YES;
++
++    case PropertyNotify:
++        if (event->xproperty.window != _window)
++            return NO;
++        [self handlePropertyNotify:&event->xproperty];
++        return YES;
++
++    case DestroyNotify:
++        if (event->xdestroywindow.window != _window)
++            return NO;
++        xpbproxy_log(OS_LOG_TYPE_ERROR, "a client destroyed the requestor window");
++        [self cancelAll];
++        if (_destroyedHandler)
++            _destroyedHandler();
++        return YES;
++
++    default:
++        return NO;
++    }
++}
++
++@end
+diff --git a/hw/xquartz/pbproxy/xpb-x11.h b/hw/xquartz/pbproxy/xpb-x11.h
+new file mode 100644
+index 000000000..70c4e7ff5
+--- /dev/null
++++ b/hw/xquartz/pbproxy/xpb-x11.h
+@@ -0,0 +1,123 @@
++/* xpb-x11.h -- an Xlib connection driven by a dispatch queue
++ *
++ * Copyright (c) 2026 Apple Inc. All rights reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person
++ * obtaining a copy of this software and associated documentation files
++ * (the "Software"), to deal in the Software without restriction,
++ * including without limitation the rights to use, copy, modify, merge,
++ * publish, distribute, sublicense, and/or sell copies of the Software,
++ * and to permit persons to whom the Software is furnished to do so,
++ * subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
++ * HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * Except as contained in this notice, the name(s) of the above
++ * copyright holders shall not be used in advertising or otherwise to
++ * promote the sale, use or other dealings in this Software without
++ * prior written authorization.
++ */
++
++#ifndef XPB_X11_H
++#define XPB_X11_H 1
++
++#include "pbproxy.h"
++
++NS_ASSUME_NONNULL_BEGIN
++
++/*
++ * One Xlib connection. All Xlib calls on it run on its queue. Xlib reads events into its own queue during any round
++ * trip, and the socket is then no longer readable for them, so every block that calls Xlib must end with -drain.
++ * -perform: and the timers of the users of this class do that.
++ */
++@interface XPBDisplay : NSObject
++
++- (instancetype)initWithDisplay:(Display *)dpy queue:(dispatch_queue_t)queue name:(NSString *)name;
++
++@property (nonatomic, readonly) Display *dpy;
++@property (nonatomic, readonly) dispatch_queue_t queue;
++@property (nonatomic, readonly) NSString *name;
++@property (nonatomic, readonly, getter=isClosed) BOOL closed;
++
++/* Called on the queue for each event. */
++@property (nonatomic, copy, nullable) void (^eventHandler)(XEvent *event);
++
++/* Called once, on the queue, when the connection to the server breaks. */
++@property (nonatomic, copy, nullable) dispatch_block_t closedHandler;
++
++/* Another connection on the same queue. -drain drains it too. */
++@property (nonatomic, weak, nullable) XPBDisplay *linkedDisplay;
++
++/* Starts the read source. Call on the queue. */
++- (void)start;
++
++/* Stops the read source and closes the connection. Call on the queue. */
++- (void)close;
++
++/* Runs a block on the queue, then drains. Drops the block if the connection is closed. */
++- (void)perform:(dispatch_block_t)block;
++
++/* As -perform:, but runs fallback on the queue in place of a dropped block. */
++- (void)perform:(dispatch_block_t)block fallback:(nullable dispatch_block_t)fallback;
++
++/* Processes every queued event and flushes. Call on the queue. */
++- (void)drain;
++
++/* Cached XInternAtom and XGetAtomName. Call on the queue. */
++- (Atom)atom:(NSString *)name;
++- (nullable NSString *)nameOfAtom:(Atom)atom;
++
++/*
++ * The current server time, from a zero-length property append on a window that selects PropertyChangeMask. Returns
++ * CurrentTime on failure.
++ */
++- (Time)serverTimeWithWindow:(Window)window;
++
++/* The largest property, in bytes, that one ChangeProperty request can carry. */
++@property (nonatomic, readonly) NSUInteger maxPropertyBytes;
++
++/*
++ * Selects PropertyChangeMask on another client's window, counted, so that transfers to the same window from several
++ * owners on this connection do not clear each other's selection.
++ */
++- (void)selectPropertyEventsOnWindow:(Window)window;
++- (void)deselectPropertyEventsOnWindow:(Window)window;
++
++@end
++
++/* Server times are 32-bit milliseconds that wrap after 49.7 days, so compare them modulo 2^32. */
++static inline BOOL
++XPBTimeIsBefore(Time a, Time b)
++{
++    return (int32_t)((uint32_t)a - (uint32_t)b) < 0;
++}
++
++/* A dispatch timer on a queue. The handler runs on the queue. */
++dispatch_source_t
++XPBMakeTimer(dispatch_queue_t queue, double seconds, dispatch_block_t handler);
++
++/* Restarts a timer from now. */
++void
++XPBRearmTimer(dispatch_source_t timer, double seconds);
++
++/* The atoms in a format 32 property, which Xlib returns as an array of long. */
++NSArray<NSNumber *> *
++XPBAtomsFromData(NSData *data);
++
++/* A format 32 property value for Xlib, from atoms. */
++NSData *
++XPBDataFromAtoms(NSArray<NSNumber *> *atoms);
++
++NS_ASSUME_NONNULL_END
++
++#endif /* XPB_X11_H */
+diff --git a/hw/xquartz/pbproxy/xpb-x11.m b/hw/xquartz/pbproxy/xpb-x11.m
+new file mode 100644
+index 000000000..0af1cd346
+--- /dev/null
++++ b/hw/xquartz/pbproxy/xpb-x11.m
+@@ -0,0 +1,383 @@
++/* xpb-x11.m -- an Xlib connection driven by a dispatch queue
++ *
++ * Copyright (c) 2026 Apple Inc. All rights reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person
++ * obtaining a copy of this software and associated documentation files
++ * (the "Software"), to deal in the Software without restriction,
++ * including without limitation the rights to use, copy, modify, merge,
++ * publish, distribute, sublicense, and/or sell copies of the Software,
++ * and to permit persons to whom the Software is furnished to do so,
++ * subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
++ * HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * Except as contained in this notice, the name(s) of the above
++ * copyright holders shall not be used in advertising or otherwise to
++ * promote the sale, use or other dealings in this Software without
++ * prior written authorization.
++ */
++
++#import "xpb-x11.h"
++
++#include <X11/Xatom.h>
++
++@interface XPBDisplay ()
++- (void)connectionBroke;
++- (void)closeConnection;
++- (void)drainOwnEvents;
++@end
++
++@implementation XPBDisplay {
++    dispatch_source_t _source;
++    NSMutableDictionary<NSString *, NSNumber *> *_atomsByName;
++    NSMutableDictionary<NSNumber *, NSString *> *_namesByAtom;
++    NSMutableDictionary<NSNumber *, NSNumber *> *_propertySelections;
++    BOOL _closedHandlerCalled;
++    BOOL _cancelHandlerRan;
++    BOOL _closeRequested;
++}
++
++static int
++io_error_handler(Display *dpy)
++{
++    xpbproxy_log(OS_LOG_TYPE_ERROR, "lost the connection to the X server");
++    return 0;
++}
++
++/*
++ * Xlib calls this instead of exit(). The connection is unusable from now on, but Xlib returns to its caller, so the
++ * session can shut down in order.
++ */
++static void
++io_error_exit_handler(Display *dpy, void *user_data)
++{
++    XPBDisplay *display = (__bridge XPBDisplay *)user_data;
++
++    [display connectionBroke];
++}
++
++/* Installed for the close, so that an I/O error during XCloseDisplay does not call exit(). */
++static void
++ignore_io_error_exit(Display *dpy, void *user_data)
++{
++}
++
++- (instancetype)initWithDisplay:(Display *)dpy queue:(dispatch_queue_t)queue name:(NSString *)name
++{
++    static dispatch_once_t once;
++
++    self = [super init];
++    if (!self)
++        return nil;
++
++    dispatch_once(&once, ^{
++        XSetIOErrorHandler(io_error_handler);
++    });
++
++    _dpy = dpy;
++    _queue = queue;
++    _name = [name copy];
++    _atomsByName = [NSMutableDictionary dictionary];
++    _namesByAtom = [NSMutableDictionary dictionary];
++    _propertySelections = [NSMutableDictionary dictionary];
++
++    XSetIOErrorExitHandler(dpy, io_error_exit_handler, (__bridge void *)self);
++    return self;
++}
++
++- (void)connectionBroke
++{
++    if (_closed)
++        return;
++    _closed = YES;
++
++    if (_source)
++        dispatch_source_cancel(_source);
++
++    if (!_closedHandlerCalled && _closedHandler) {
++        _closedHandlerCalled = YES;
++        dispatch_block_t handler = _closedHandler;
++        /* Let the Xlib call that failed return before the handler tears down. */
++        dispatch_async(_queue, handler);
++    }
++}
++
++- (void)setClosedHandler:(dispatch_block_t)closedHandler
++{
++    _closedHandler = [closedHandler copy];
++
++    /* The connection can break before the owner sets the handler. Report that break now. */
++    if (_closed && _closedHandler && !_closedHandlerCalled && _dpy) {
++        _closedHandlerCalled = YES;
++        dispatch_async(_queue, _closedHandler);
++    }
++}
++
++- (void)start
++{
++    __weak XPBDisplay *weakSelf = self;
++
++    /* A read source on a broken connection fires without end. */
++    if (_closed)
++        return;
++
++    _source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, ConnectionNumber(_dpy), 0, _queue);
++    dispatch_source_set_event_handler(_source, ^{
++        [weakSelf drain];
++    });
++    /*
++     * libdispatch requires that the descriptor stays open until the cancel handler runs. The handler keeps self until
++     * then, and libdispatch releases it after it runs.
++     */
++    dispatch_source_set_cancel_handler(_source, ^{
++        self->_cancelHandlerRan = YES;
++        if (self->_closeRequested)
++            [self closeConnection];
++    });
++    dispatch_resume(_source);
++
++    /* Setup round trips can queue events before the source exists. */
++    [self drain];
++}
++
++- (void)close
++{
++    _closed = YES;
++    _linkedDisplay = nil;
++
++    if (_source && !_cancelHandlerRan) {
++        /* The cancel handler closes the connection, so the descriptor stays open until then. */
++        _closeRequested = YES;
++        dispatch_source_cancel(_source);
++        return;
++    }
++    [self closeConnection];
++}
++
++- (void)closeConnection
++{
++    if (!_dpy)
++        return;
++    XSetIOErrorExitHandler(_dpy, ignore_io_error_exit, NULL);
++    XCloseDisplay(_dpy);
++    _dpy = NULL;
++}
++
++- (void)dealloc
++{
++    if (_dpy)
++        XSetIOErrorExitHandler(_dpy, ignore_io_error_exit, NULL);
++}
++
++- (void)perform:(dispatch_block_t)block
++{
++    [self perform:block fallback:nil];
++}
++
++- (void)perform:(dispatch_block_t)block fallback:(dispatch_block_t)fallback
++{
++    __weak XPBDisplay *weakSelf = self;
++
++    dispatch_async(_queue, ^{
++        XPBDisplay *display = weakSelf;
++        if (!display || display.closed) {
++            if (fallback)
++                fallback();
++            return;
++        }
++        block();
++        [display drain];
++    });
++}
++
++- (void)drain
++{
++    XPBDisplay *linked = _linkedDisplay;
++
++    /*
++     * A handler for one connection can make round trips on the other, which leaves events in its queue. Repeat until
++     * neither queue holds an event.
++     */
++    do {
++        [self drainOwnEvents];
++        [linked drainOwnEvents];
++    } while ((!_closed && _dpy && XQLength(_dpy) > 0) ||
++             (linked && !linked.closed && linked.dpy && XQLength(linked.dpy) > 0));
++}
++
++- (void)drainOwnEvents
++{
++    if (_closed || !_dpy)
++        return;
++
++    /* XPending flushes, and reads what the server already sent. */
++    while (!_closed && XPending(_dpy) > 0) {
++        @autoreleasepool {
++            XEvent event;
++
++            XNextEvent(_dpy, &event);
++            if (_eventHandler)
++                _eventHandler(&event);
++        }
++    }
++
++    if (!_closed)
++        XFlush(_dpy);
++}
++
++- (Atom)atom:(NSString *)name
++{
++    NSNumber *cached = _atomsByName[name];
++    if (cached)
++        return cached.unsignedLongValue;
++    if (!_dpy)
++        return None;
++
++    Atom atom = XInternAtom(_dpy, name.UTF8String, False);
++    if (atom != None) {
++        _atomsByName[name] = @(atom);
++        _namesByAtom[@(atom)] = name;
++    }
++    return atom;
++}
++
++- (NSString *)nameOfAtom:(Atom)atom
++{
++    if (atom == None)
++        return nil;
++
++    NSString *cached = _namesByAtom[@(atom)];
++    if (cached)
++        return cached;
++    if (!_dpy)
++        return nil;
++
++    char *raw = XGetAtomName(_dpy, atom);
++    if (!raw)
++        return nil;
++
++    NSString *name = [NSString stringWithUTF8String:raw];
++    XFree(raw);
++    if (name) {
++        _namesByAtom[@(atom)] = name;
++        _atomsByName[name] = @(atom);
++    }
++    return name;
++}
++
++typedef struct {
++    Window window;
++    Atom atom;
++} time_match;
++
++static Bool
++is_time_event(Display *dpy, XEvent *event, XPointer arg)
++{
++    time_match *match = (time_match *)arg;
++
++    return event->type == PropertyNotify && event->xproperty.window == match->window &&
++           event->xproperty.atom == match->atom;
++}
++
++- (Time)serverTimeWithWindow:(Window)window
++{
++    time_match match = { window, [self atom:@"_XQUARTZ_PBPROXY_TIME"] };
++    XEvent event;
++
++    XChangeProperty(_dpy, window, match.atom, XA_STRING, 8, PropModeAppend, NULL, 0);
++
++    /* The server sends the PropertyNotify before it answers the sync. */
++    XSync(_dpy, False);
++    if (!_closed && XCheckIfEvent(_dpy, &event, is_time_event, (XPointer)&match))
++        return event.xproperty.time;
++
++    xpbproxy_log(OS_LOG_TYPE_ERROR, "could not read the server time");
++    return CurrentTime;
++}
++
++- (void)selectPropertyEventsOnWindow:(Window)window
++{
++    NSUInteger count = _propertySelections[@(window)].unsignedIntegerValue;
++
++    if (count == 0 && !_closed)
++        XSelectInput(_dpy, window, PropertyChangeMask);
++    _propertySelections[@(window)] = @(count + 1);
++}
++
++- (void)deselectPropertyEventsOnWindow:(Window)window
++{
++    NSUInteger count = _propertySelections[@(window)].unsignedIntegerValue;
++
++    if (count > 1) {
++        _propertySelections[@(window)] = @(count - 1);
++        return;
++    }
++    [_propertySelections removeObjectForKey:@(window)];
++    if (count == 1 && !_closed)
++        XSelectInput(_dpy, window, NoEventMask);
++}
++
++- (NSUInteger)maxPropertyBytes
++{
++    long units = XExtendedMaxRequestSize(_dpy);
++
++    if (units <= 0)
++        units = XMaxRequestSize(_dpy);
++
++    /* Leave room for the request header. */
++    return (NSUInteger)units * 4 - 64;
++}
++
++@end
++
++dispatch_source_t
++XPBMakeTimer(dispatch_queue_t queue, double seconds, dispatch_block_t handler)
++{
++    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
++
++    dispatch_source_set_event_handler(timer, handler);
++    XPBRearmTimer(timer, seconds);
++    dispatch_resume(timer);
++    return timer;
++}
++
++void
++XPBRearmTimer(dispatch_source_t timer, double seconds)
++{
++    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
++                              DISPATCH_TIME_FOREVER, NSEC_PER_SEC / 20);
++}
++
++NSArray<NSNumber *> *
++XPBAtomsFromData(NSData *data)
++{
++    const long *values = data.bytes;
++    NSUInteger count = data.length / sizeof(long);
++    NSMutableArray<NSNumber *> *atoms = [NSMutableArray arrayWithCapacity:count];
++
++    for (NSUInteger i = 0; i < count; i++)
++        [atoms addObject:@((Atom)values[i])];
++    return atoms;
++}
++
++NSData *
++XPBDataFromAtoms(NSArray<NSNumber *> *atoms)
++{
++    NSMutableData *data = [NSMutableData dataWithLength:atoms.count * sizeof(long)];
++    long *values = data.mutableBytes;
++
++    for (NSUInteger i = 0; i < atoms.count; i++)
++        values[i] = (long)atoms[i].unsignedLongValue;
++    return data;
++}
+-- 
+2.54.0 (Apple Git-156)
+

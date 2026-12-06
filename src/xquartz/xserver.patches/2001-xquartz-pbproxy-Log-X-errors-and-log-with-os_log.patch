@@ -1,0 +1,182 @@
+From 401bd8180afab394fa75e71f8d9f346df870b62f Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Sat, 5 Dec 2026 19:30:57 -0800
+Subject: [PATCH 2001/2007] xquartz/pbproxy: Log X errors, and log with os_log
+
+pbproxy discarded every X error, and its debug messages went to ASL, which is deprecated.
+
+Log through os_log under the X11 subsystem with a pbproxy category, and log each X error with its request and
+resource. Stop logging pasteboard text. The new selection engine logs through the same xpbproxy_log.
+
+Part-of: https://github.com/XQuartz/XQuartz/issues/142
+Part-of: https://github.com/XQuartz/XQuartz/issues/296
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ hw/xquartz/pbproxy/app-main.m    | 25 -------------------
+ hw/xquartz/pbproxy/main.m        | 42 ++++++++++++++++++++++++++++++++
+ hw/xquartz/pbproxy/pbproxy.h     | 25 +++++--------------
+ hw/xquartz/pbproxy/x-selection.m |  5 ----
+ 4 files changed, 48 insertions(+), 49 deletions(-)
+
+diff --git a/hw/xquartz/pbproxy/app-main.m b/hw/xquartz/pbproxy/app-main.m
+index 825980caf..3933d2c50 100644
+--- a/hw/xquartz/pbproxy/app-main.m
++++ b/hw/xquartz/pbproxy/app-main.m
+@@ -47,31 +47,6 @@
+     }
+ }
+ 
+-void
+-ErrorF(const char * f, ...)
+-{
+-    va_list args;
+-
+-    va_start(args, f);
+-    vfprintf(stderr, f, args);
+-    va_end(args);
+-}
+-
+-/* TODO: Have this actually log to ASL */
+-void
+-xq_asl_log(int level, const char *subsystem, const char *file,
+-           const char *function, int line, const char *fmt,
+-           ...)
+-{
+-#ifdef DEBUG
+-    va_list args;
+-
+-    va_start(args, fmt);
+-    vfprintf(stderr, fmt, args);
+-    va_end(args);
+-#endif
+-}
+-
+ int
+ main(int argc, const char *argv[])
+ {
+diff --git a/hw/xquartz/pbproxy/main.m b/hw/xquartz/pbproxy/main.m
+index 92cde0437..6f0ff26f3 100644
+--- a/hw/xquartz/pbproxy/main.m
++++ b/hw/xquartz/pbproxy/main.m
+@@ -32,6 +32,7 @@
+ #import "x-selection.h"
+ 
+ #include <pthread.h>
++#include <string.h>
+ #include <unistd.h>
+ #include <X11/extensions/applewm.h>
+ 
+@@ -69,9 +70,50 @@
+     return 0;
+ }
+ 
++void
++xpbproxy_log(os_log_type_t type, const char *fmt, ...)
++{
++    static os_log_t log;
++    static dispatch_once_t once;
++    char *msg = NULL;
++    va_list args;
++
++    dispatch_once(&once, ^{
++        log = os_log_create(BUNDLE_ID_PREFIX ".X11", "pbproxy");
++    });
++
++    if (!os_log_type_enabled(log, type))
++        return;
++
++    va_start(args, fmt);
++    if (vasprintf(&msg, fmt, args) < 0)
++        msg = NULL;
++    va_end(args);
++
++    if (msg) {
++        /* Messages from ErrorF callers end in a newline, which os_log does not need. */
++        size_t len = strlen(msg);
++        if (len && msg[len - 1] == '\n')
++            msg[len - 1] = '\0';
++        os_log_with_type(log, type, "%{public}s", msg);
++        free(msg);
++    }
++}
++
+ static int
+ x_error_handler(Display *dpy, XErrorEvent *errevent)
+ {
++    char text[128] = "";
++
++    /*
++     * Errors are routine here: a requestor or owner can exit at any time.
++     * Log them, so that a failed transfer leaves evidence.
++     */
++    XGetErrorText(dpy, errevent->error_code, text, sizeof(text));
++    xpbproxy_log(OS_LOG_TYPE_DEFAULT,
++                 "X error: %s (request %u.%u, resource 0x%lx, serial %lu)",
++                 text, errevent->request_code, errevent->minor_code,
++                 errevent->resourceid, errevent->serial);
+     return 0;
+ }
+ 
+diff --git a/hw/xquartz/pbproxy/pbproxy.h b/hw/xquartz/pbproxy/pbproxy.h
+index ae3a8d34e..297984038 100644
+--- a/hw/xquartz/pbproxy/pbproxy.h
++++ b/hw/xquartz/pbproxy/pbproxy.h
+@@ -33,7 +33,7 @@
+ 
+ #import  <Foundation/Foundation.h>
+ 
+-#include <asl.h>
++#include <os/log.h>
+ 
+ #define  Cursor X_Cursor
+ #undef _SHAPE_H_
+@@ -76,25 +76,12 @@ extern BOOL xpbproxy_have_xfixes;
+ extern BOOL
+ xpbproxy_input_register(void);
+ 
+-/* os/log.c or app-main.m */
+-extern void
+-ErrorF(const char *f, ...) _X_ATTRIBUTE_PRINTF(1, 2);
+-
+-/* from darwin.h */
+-_X_ATTRIBUTE_PRINTF(6, 7)
++/* from main.m */
+ extern void
+-xq_asl_log(int level, const char *subsystem, const char *file,
+-           const char *function, int line, const char *fmt,
+-           ...);
++xpbproxy_log(os_log_type_t type, const char *fmt, ...) _X_ATTRIBUTE_PRINTF(2, 3);
+ 
+-#define ASL_LOG(level, subsystem, msg, args ...) xq_asl_log(level, subsystem, \
+-                                                            __FILE__, \
+-                                                            __FUNCTION__, \
+-                                                            __LINE__, msg, \
+-                                                            ## args)
+-#define DebugF(msg, args ...)                    ASL_LOG(ASL_LEVEL_DEBUG, \
+-                                                         "xpbproxy", msg, \
+-                                                         ## args)
+-#define TRACE()                                  DebugF("TRACE")
++#define ErrorF(msg, args ...) xpbproxy_log(OS_LOG_TYPE_ERROR, msg, ## args)
++#define DebugF(msg, args ...) xpbproxy_log(OS_LOG_TYPE_DEBUG, "%s: " msg, __func__, ## args)
++#define TRACE()               DebugF("TRACE")
+ 
+ #endif /* PBPROXY_H */
+diff --git a/hw/xquartz/pbproxy/x-selection.m b/hw/xquartz/pbproxy/x-selection.m
+index f4f2b9a6b..07f2fe963 100644
+--- a/hw/xquartz/pbproxy/x-selection.m
++++ b/hw/xquartz/pbproxy/x-selection.m
+@@ -680,11 +680,6 @@ - (void) send_string:(XSelectionRequestEvent *)e utf8:(BOOL)utf8 pasteboard:(
+          * We want the length in bytes.
+          */
+         length = strlen(bytes);
+-
+-        if (length < 50) {
+-            DebugF("UTF-8: %s\n", bytes);
+-            DebugF("UTF-8 length: %lu\n", length);
+-        }
+     }
+     else {
+         DebugF("Latin-1\n");
+-- 
+2.54.0 (Apple Git-156)
+

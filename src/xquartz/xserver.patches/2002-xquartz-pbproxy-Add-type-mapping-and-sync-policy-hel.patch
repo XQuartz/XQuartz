@@ -1,0 +1,849 @@
+From 5c461a462fca2dddfde53f388b08ebbde6ef0df1 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Sat, 5 Dec 2026 19:36:11 -0800
+Subject: [PATCH 2002/2007] xquartz/pbproxy: Add type mapping and sync policy
+ helpers
+
+The new selection engine carries every flavor of a copy between X11 targets and pasteboard UTIs, marks content that it
+copies so that it can detect its own echo, and withholds secrets from X11 clients, which can run on another host. Put
+the mapping, the text and URI conversions, the provenance stamp, and the content policy in pure functions, so that a
+unit test covers them without an X server.
+
+Part-of: https://github.com/XQuartz/XQuartz/issues/142
+Part-of: https://github.com/XQuartz/XQuartz/issues/296
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ hw/xquartz/pbproxy/meson.build           |  22 +-
+ hw/xquartz/pbproxy/test/xpb-types-test.m | 214 ++++++++++++
+ hw/xquartz/pbproxy/xpb-types.h           | 139 ++++++++
+ hw/xquartz/pbproxy/xpb-types.m           | 408 +++++++++++++++++++++++
+ 4 files changed, 782 insertions(+), 1 deletion(-)
+ create mode 100644 hw/xquartz/pbproxy/test/xpb-types-test.m
+ create mode 100644 hw/xquartz/pbproxy/xpb-types.h
+ create mode 100644 hw/xquartz/pbproxy/xpb-types.m
+
+diff --git a/hw/xquartz/pbproxy/meson.build b/hw/xquartz/pbproxy/meson.build
+index 206cbdca3..4cd08b8d6 100644
+--- a/hw/xquartz/pbproxy/meson.build
++++ b/hw/xquartz/pbproxy/meson.build
+@@ -10,17 +10,37 @@ endif
+ 
+ libapplewm_dep = dependency('applewm', version: '>=1.4')
+ 
++cocoa = dependency('Cocoa', method: 'extraframework')
++coreservices = dependency('CoreServices', method: 'extraframework')
++
++# New pbproxy code uses ARC. NSUserDefaults+XQuartzDefaults.m does not, so it
++# stays in the outer library.
++libxpbproxy_core = static_library('xpbproxy_core',
++    ['xpb-types.m'],
++    include_directories: ['..'],
++    dependencies: [coreservices],
++    objc_args: pbproxy_defs + ['-fobjc-arc'],
++)
++
+ libxpbproxy = static_library('xpbproxy',
+     ['../NSUserDefaults+XQuartzDefaults.m',
+      'main.m',
+      'x-input.m',
+      'x-selection.m'],
+     include_directories: ['..'],
++    link_whole: libxpbproxy_core,
+     dependencies: [applewmproto_dep, libapplewm_dep, dependency('xfixes'), dependency('x11')],
+     objc_args: pbproxy_defs,
+ )
+ 
+-cocoa = dependency('Cocoa', method: 'extraframework')
++xpb_types_test = executable('xpb-types-test',
++    'test/xpb-types-test.m',
++    include_directories: ['.'],
++    link_with: libxpbproxy_core,
++    dependencies: [cocoa, coreservices],
++    objc_args: ['-fobjc-arc'],
++)
++test('xpb-types', xpb_types_test, suite: 'xquartz')
+ 
+ # standalone xpbproxy
+ if build_standalone_pbproxy
+diff --git a/hw/xquartz/pbproxy/test/xpb-types-test.m b/hw/xquartz/pbproxy/test/xpb-types-test.m
+new file mode 100644
+index 000000000..d17021e33
+--- /dev/null
++++ b/hw/xquartz/pbproxy/test/xpb-types-test.m
+@@ -0,0 +1,214 @@
++/* xpb-types-test.m -- unit tests for the pbproxy type helpers
++ *
++ * Copyright (c) 2026 Apple Inc. All rights reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person
++ * obtaining a copy of this software and associated documentation files
++ * (the "Software"), to deal in the Software without restriction,
++ * including without limitation the rights to use, copy, modify, merge,
++ * publish, distribute, sublicense, and/or sell copies of the Software,
++ * and to permit persons to whom the Software is furnished to do so,
++ * subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
++ * HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * Except as contained in this notice, the name(s) of the above
++ * copyright holders shall not be used in advertising or otherwise to
++ * promote the sale, use or other dealings in this Software without
++ * prior written authorization.
++ */
++
++#import "xpb-types.h"
++
++#include <stdio.h>
++
++static int failures;
++
++/* Reports a failed condition with a message that says what went wrong. */
++#define CHECK(cond, ...) do { \
++        if (!(cond)) { \
++            fprintf(stderr, "%s:%d: FAIL: %s: ", __FILE__, __LINE__, #cond); \
++            fprintf(stderr, __VA_ARGS__); \
++            fprintf(stderr, "\n"); \
++            failures++; \
++        } \
++} while (0)
++
++#define CHECK_UTI(target, expected) \
++    CHECK([XPBUTIForTarget(target) isEqualToString:expected], "%s maps to %s, expected %s", \
++          [target UTF8String], XPBUTIForTarget(target).UTF8String, [expected UTF8String])
++
++static void
++test_target_mapping(void)
++{
++    NSString *officePrivate = @"application/x-openoffice-embed-source-xml;windows_formatname=\"Star Embed Source\"";
++
++    CHECK_UTI(@"UTF8_STRING", XPBUTIPlainText);
++    CHECK_UTI(@"STRING", XPBUTIPlainText);
++    CHECK_UTI(@"text/html", XPBUTIHTML);
++    CHECK_UTI(@"text/html;charset=utf-8", XPBUTIHTML);
++    CHECK_UTI(@"image/png", XPBUTIPNG);
++    CHECK_UTI(@"text/uri-list", XPBUTIFileURL);
++    CHECK(XPBUTIForTarget(@"TARGETS") == nil, "TARGETS is a meta target and has no UTI");
++    CHECK(XPBUTIForTarget(@"TIMESTAMP") == nil, "TIMESTAMP is a meta target and has no UTI");
++    CHECK(XPBUTIForTarget(officePrivate) == nil, "an unknown MIME type maps to %s",
++          XPBUTIForTarget(officePrivate).UTF8String);
++    CHECK(XPBUTIForTarget(@"_GTK_PRIVATE") == nil, "a toolkit-private atom has no UTI");
++}
++
++/* XQuartz#296: an owner that offers text and a rendering must give text. */
++static void
++test_choose_targets(void)
++{
++    NSDictionary *chosen = XPBChooseTargets(@[ @"TARGETS", @"image/png", @"STRING", @"UTF8_STRING",
++                                               @"text/html", @"COMPOUND_TEXT", @"image/bmp" ]);
++
++    CHECK([chosen[XPBUTIPlainText] isEqualToString:@"UTF8_STRING"], "plain text comes from %s, expected UTF8_STRING",
++          [chosen[XPBUTIPlainText] UTF8String]);
++    CHECK([chosen[XPBUTIHTML] isEqualToString:@"text/html"], "HTML comes from %s", [chosen[XPBUTIHTML] UTF8String]);
++    CHECK([chosen[XPBUTIPNG] isEqualToString:@"image/png"], "the image is dropped when text is present");
++    CHECK(chosen[@"TARGETS"] == nil, "TARGETS was chosen as content");
++
++    chosen = XPBChooseTargets(@[ @"STRING", @"TEXT" ]);
++    CHECK([chosen[XPBUTIPlainText] isEqualToString:@"STRING"], "STRING must rank above TEXT, got %s",
++          [chosen[XPBUTIPlainText] UTF8String]);
++}
++
++static void
++test_targets_for_utis(void)
++{
++    NSArray *targets = XPBTargetsForUTIs(@[ XPBUTIPlainText, XPBUTIHTML, XPBStampType ]);
++    const char *list = [targets componentsJoinedByString:@" "].UTF8String;
++
++    CHECK([targets containsObject:@"UTF8_STRING"], "text offers no UTF8_STRING: %s", list);
++    CHECK([targets containsObject:@"STRING"], "text offers no STRING: %s", list);
++    CHECK([targets containsObject:@"COMPOUND_TEXT"], "text offers no COMPOUND_TEXT: %s", list);
++    CHECK([targets containsObject:@"text/html"], "HTML is not offered: %s", list);
++    CHECK(![targets containsObject:@"image/png"], "an image is offered for text: %s", list);
++    CHECK([targets indexOfObject:@"UTF8_STRING"] == 0, "UTF8_STRING is not first: %s", list);
++
++    targets = XPBTargetsForUTIs(@[ XPBUTITIFF ]);
++    list = [targets componentsJoinedByString:@" "].UTF8String;
++    CHECK([targets containsObject:@"image/png"], "TIFF is not offered as PNG: %s", list);
++    CHECK([targets containsObject:@"image/tiff"], "TIFF is not offered as TIFF: %s", list);
++
++    targets = XPBTargetsForUTIs(@[ XPBUTIFileURL ]);
++    CHECK([targets containsObject:@"text/uri-list"], "a file URL is not offered as text/uri-list");
++}
++
++static void
++test_conversion(void)
++{
++    NSString *source = nil;
++
++    CHECK(XPBConversionForTarget(@"UTF8_STRING", @[ XPBUTIPlainText ], &source) == XPBConversionUTF8,
++          "UTF8_STRING is not served as UTF-8");
++    CHECK([source isEqualToString:XPBUTIPlainText], "UTF8_STRING reads %s", source.UTF8String);
++    CHECK(XPBConversionForTarget(@"STRING", @[ XPBUTIPlainText ], &source) == XPBConversionLatin1,
++          "STRING is not served as Latin-1");
++    CHECK(XPBConversionForTarget(@"COMPOUND_TEXT", @[ XPBUTIPlainText ], &source) == XPBConversionCompoundText,
++          "COMPOUND_TEXT is not converted");
++    CHECK(XPBConversionForTarget(@"TEXT", @[ XPBUTIPlainText ], &source) == XPBConversionUTF8,
++          "TEXT is not served as UTF-8");
++    CHECK(XPBConversionForTarget(@"image/png", @[ XPBUTITIFF ], &source) == XPBConversionPNG,
++          "image/png is not converted from TIFF");
++    CHECK([source isEqualToString:XPBUTITIFF], "image/png reads %s", source.UTF8String);
++    CHECK(XPBConversionForTarget(@"image/png", @[ XPBUTITIFF, XPBUTIPNG ], &source) == XPBConversionRaw,
++          "image/png is converted although PNG is present");
++    CHECK([source isEqualToString:XPBUTIPNG], "image/png reads %s", source.UTF8String);
++    CHECK(XPBConversionForTarget(@"text/html", @[ XPBUTIHTML ], &source) == XPBConversionRaw,
++          "text/html is not served from public.html");
++    CHECK(XPBConversionForTarget(@"text/html", @[ XPBUTIPlainText ], &source) == XPBConversionNone,
++          "text/html is served from plain text");
++    CHECK(source == nil, "a failed conversion names source %s", source.UTF8String);
++    CHECK(XPBConversionForTarget(@"text/uri-list", @[ XPBUTIURL ], &source) == XPBConversionURIList,
++          "text/uri-list is not served from public.url");
++}
++
++static void
++test_text(void)
++{
++    NSData *latin1 = [NSData dataWithBytes:"caf\xe9" length:4];
++    NSData *utf8 = XPBUTF8FromTargetData(@"STRING", latin1);
++    NSData *back = XPBLatin1FromUTF8([@"café ☃ 😀" dataUsingEncoding:NSUTF8StringEncoding]);
++
++    CHECK([utf8 isEqualToData:[@"café" dataUsingEncoding:NSUTF8StringEncoding]], "Latin-1 to UTF-8 gave %s",
++          utf8.description.UTF8String);
++    CHECK(XPBUTF8FromTargetData(@"text/html", latin1) == nil, "text/html was decoded as plain text");
++    CHECK([back isEqualToData:[NSData dataWithBytes:"caf\xe9 ? ?" length:8]],
++          "UTF-8 to Latin-1 gave %s, expected one '?' per character outside Latin-1", back.description.UTF8String);
++}
++
++static void
++test_uri_list(void)
++{
++    NSData *list = [@"# comment\r\nfile:///tmp/a\r\n\r\nhttps://www.xquartz.org/\n"
++                    dataUsingEncoding:NSUTF8StringEncoding];
++    NSData *expected = [@"file:///tmp/a\r\nhttps://www.xquartz.org/\r\n" dataUsingEncoding:NSUTF8StringEncoding];
++    NSArray *uris = XPBParseURIList(list);
++
++    CHECK(uris.count == 2, "parsed %lu URIs, expected 2", (unsigned long)uris.count);
++    if (uris.count != 2)
++        return;
++    CHECK([uris[0] isEqualToString:@"file:///tmp/a"], "first URI is %s", [uris[0] UTF8String]);
++    CHECK([XPBUTIForURIString(uris[0]) isEqualToString:XPBUTIFileURL], "a file: URI is not a file URL");
++    CHECK([XPBUTIForURIString(uris[1]) isEqualToString:XPBUTIURL], "an https: URI is not a web URL");
++    CHECK([XPBMakeURIList(uris) isEqualToData:expected], "text/uri-list does not use CRLF line ends");
++}
++
++static void
++test_stamp(void)
++{
++    NSData *stamp = XPBMakeStamp(@"CLIPBOARD", 1234);
++    NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:stamp options:0 format:NULL error:NULL];
++
++    CHECK([plist isKindOfClass:NSDictionary.class], "the stamp is not a property list dictionary");
++    CHECK([plist[@"identity"] isEqualToString:XPBHostIdentity()], "the stamp names identity %s",
++          [plist[@"identity"] description].UTF8String);
++    CHECK([plist[@"selection"] isEqualToString:@"CLIPBOARD"], "the stamp names selection %s",
++          [plist[@"selection"] description].UTF8String);
++}
++
++static void
++test_content_policy(void)
++{
++    CHECK(XPBContentPolicyForTypes(@[ XPBUTIPlainText ]) == XPBContentAllowed, "plain text is withheld");
++    CHECK(XPBContentPolicyForTypes(@[ XPBUTIPlainText, @"org.nspasteboard.ConcealedType" ]) == XPBContentConcealed,
++          "concealed content is not marked concealed");
++    CHECK(XPBContentPolicyForTypes(@[ @"org.nspasteboard.TransientType", @"org.nspasteboard.ConcealedType" ]) ==
++          XPBContentTransient, "the transient marker does not take precedence");
++    CHECK(XPBContentPolicyForTypes(@[ XPBUTIPlainText, @"com.apple.is-remote-clipboard" ]) == XPBContentAllowed,
++          "Universal Clipboard content is withheld");
++}
++
++int
++main(void)
++{
++    @autoreleasepool {
++        test_target_mapping();
++        test_choose_targets();
++        test_targets_for_utis();
++        test_conversion();
++        test_text();
++        test_uri_list();
++        test_stamp();
++        test_content_policy();
++    }
++
++    if (failures) {
++        fprintf(stderr, "%d failure(s)\n", failures);
++        return 1;
++    }
++    printf("All xpb-types tests passed.\n");
++    return 0;
++}
+diff --git a/hw/xquartz/pbproxy/xpb-types.h b/hw/xquartz/pbproxy/xpb-types.h
+new file mode 100644
+index 000000000..d9d0053e4
+--- /dev/null
++++ b/hw/xquartz/pbproxy/xpb-types.h
+@@ -0,0 +1,139 @@
++/* xpb-types.h -- X11 selection targets, pasteboard types, and sync policy
++ *
++ * Copyright (c) 2026 Apple Inc. All rights reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person
++ * obtaining a copy of this software and associated documentation files
++ * (the "Software"), to deal in the Software without restriction,
++ * including without limitation the rights to use, copy, modify, merge,
++ * publish, distribute, sublicense, and/or sell copies of the Software,
++ * and to permit persons to whom the Software is furnished to do so,
++ * subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
++ * HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * Except as contained in this notice, the name(s) of the above
++ * copyright holders shall not be used in advertising or otherwise to
++ * promote the sale, use or other dealings in this Software without
++ * prior written authorization.
++ */
++
++/* Pure helpers with no X11 connection and no NSPasteboard access, so that unit tests can link them alone. */
++
++#ifndef XPB_TYPES_H
++#define XPB_TYPES_H 1
++
++#import <Foundation/Foundation.h>
++
++NS_ASSUME_NONNULL_BEGIN
++
++/* UTIs that pbproxy writes on the pasteboard. */
++extern NSString * const XPBStampType;
++extern NSString * const XPBSentinelType;
++
++extern NSString * const XPBUTIPlainText;
++extern NSString * const XPBUTIHTML;
++extern NSString * const XPBUTIRTF;
++extern NSString * const XPBUTIFileURL;
++extern NSString * const XPBUTIURL;
++extern NSString * const XPBUTIPNG;
++extern NSString * const XPBUTIJPEG;
++extern NSString * const XPBUTITIFF;
++
++/* The maximum size of a target that pbproxy fetches before a paste asks for it. */
++extern const NSUInteger XPBEagerFetchLimit;
++
++/* How a pasteboard type becomes the bytes of an X11 target. */
++typedef NS_ENUM(NSInteger, XPBConversion) {
++    XPBConversionNone = 0,      /* No source for the target. */
++    XPBConversionRaw,           /* Copy the bytes of the UTI. */
++    XPBConversionUTF8,          /* Plain text as UTF-8. */
++    XPBConversionLatin1,        /* Plain text as ISO 8859-1, lossy. */
++    XPBConversionCompoundText,  /* Plain text as COMPOUND_TEXT (needs Xlib). */
++    XPBConversionPNG,           /* Any image as PNG. */
++    XPBConversionJPEG,          /* Any image as JPEG. */
++    XPBConversionURIList,       /* File and web URLs as text/uri-list. */
++};
++
++/*
++ * Returns the UTI for an X11 target name, or nil if pbproxy does not carry the target. text/uri-list maps to
++ * XPBUTIFileURL, and the caller splits it.
++ */
++NSString * _Nullable
++XPBUTIForTarget(NSString *target);
++
++/* Ranks targets that map to the same UTI. A higher value is a better source. */
++NSInteger
++XPBTargetPreference(NSString *target);
++
++/*
++ * Picks the target to fetch for each UTI from an owner's TARGETS list. Returns UTI -> target name. Targets with no UTI
++ * are left out.
++ */
++NSDictionary<NSString *, NSString *> *
++XPBChooseTargets(NSArray<NSString *> *targets);
++
++/* The X11 targets that pbproxy offers for a set of pasteboard UTIs, in a stable order. */
++NSArray<NSString *> *
++XPBTargetsForUTIs(NSArray<NSString *> *utis);
++
++/*
++ * The UTI and conversion that produce an X11 target from a set of pasteboard UTIs. Returns XPBConversionNone if no UTI
++ * in the set produces it.
++ */
++XPBConversion
++XPBConversionForTarget(NSString *target, NSArray<NSString *> *utis,
++                       NSString * _Nullable * _Nonnull sourceUTI);
++
++/* Converts the bytes of a text target to UTF-8. Returns nil for a target that is not plain text. */
++NSData * _Nullable
++XPBUTF8FromTargetData(NSString *target, NSData *data);
++
++/* Converts UTF-8 to ISO 8859-1. Characters outside ISO 8859-1 become '?'. */
++NSData *
++XPBLatin1FromUTF8(NSData *utf8);
++
++/* Parses text/uri-list (RFC 2483). Comment lines and empty lines are left out. */
++NSArray<NSString *> *
++XPBParseURIList(NSData *data);
++
++/* Builds text/uri-list from URL strings. */
++NSData *
++XPBMakeURIList(NSArray<NSString *> *uris);
++
++/* Returns XPBUTIFileURL for a file: URL and XPBUTIURL for any other URL. */
++NSString *
++XPBUTIForURIString(NSString *uri);
++
++/* The identity of this boot session and user. Two processes on the same Mac get the same value. */
++NSString *
++XPBHostIdentity(void);
++
++/* The provenance stamp for content that pbproxy copies from an X11 selection. */
++NSData *
++XPBMakeStamp(NSString *selection, unsigned long time);
++
++/* Why pbproxy does not copy pasteboard content to X11. */
++typedef NS_ENUM(NSInteger, XPBContentPolicy) {
++    XPBContentAllowed = 0,
++    XPBContentTransient,  /* A transient, auto-generated, or remote-clipboard marker. */
++    XPBContentConcealed,  /* A marker for a password or other secret. */
++};
++
++/* Classifies pasteboard content by its UTIs. */
++XPBContentPolicy
++XPBContentPolicyForTypes(NSArray<NSString *> *types);
++
++NS_ASSUME_NONNULL_END
++
++#endif /* XPB_TYPES_H */
+diff --git a/hw/xquartz/pbproxy/xpb-types.m b/hw/xquartz/pbproxy/xpb-types.m
+new file mode 100644
+index 000000000..f9ea2238e
+--- /dev/null
++++ b/hw/xquartz/pbproxy/xpb-types.m
+@@ -0,0 +1,408 @@
++/* xpb-types.m -- X11 selection targets, pasteboard types, and sync policy
++ *
++ * Copyright (c) 2026 Apple Inc. All rights reserved.
++ *
++ * Permission is hereby granted, free of charge, to any person
++ * obtaining a copy of this software and associated documentation files
++ * (the "Software"), to deal in the Software without restriction,
++ * including without limitation the rights to use, copy, modify, merge,
++ * publish, distribute, sublicense, and/or sell copies of the Software,
++ * and to permit persons to whom the Software is furnished to do so,
++ * subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE ABOVE LISTED COPYRIGHT
++ * HOLDER(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * Except as contained in this notice, the name(s) of the above
++ * copyright holders shall not be used in advertising or otherwise to
++ * promote the sale, use or other dealings in this Software without
++ * prior written authorization.
++ */
++
++#import "xpb-types.h"
++
++#import <CoreServices/CoreServices.h>
++#include <sys/sysctl.h>
++#include <unistd.h>
++
++/* The UTType class is macOS 11 and later, and the deployment target is older. */
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++
++NSString * const XPBStampType = @"org.xquartz.pbproxy.source";
++NSString * const XPBSentinelType = @"org.xquartz.pbproxy.sentinel";
++
++NSString * const XPBUTIPlainText = @"public.utf8-plain-text";
++NSString * const XPBUTIHTML = @"public.html";
++NSString * const XPBUTIRTF = @"public.rtf";
++NSString * const XPBUTIFileURL = @"public.file-url";
++NSString * const XPBUTIURL = @"public.url";
++NSString * const XPBUTIPNG = @"public.png";
++NSString * const XPBUTIJPEG = @"public.jpeg";
++NSString * const XPBUTITIFF = @"public.tiff";
++
++const NSUInteger XPBEagerFetchLimit = 16384;
++
++/* Fixed mappings. Other MIME types go through Launch Services. */
++static NSDictionary<NSString *, NSString *> *
++fixed_target_utis(void)
++{
++    static NSDictionary *map;
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        map = @{
++            @"UTF8_STRING": XPBUTIPlainText,
++            @"text/plain;charset=utf-8": XPBUTIPlainText,
++            @"text/plain;charset=UTF-8": XPBUTIPlainText,
++            @"STRING": XPBUTIPlainText,
++            @"TEXT": XPBUTIPlainText,
++            @"COMPOUND_TEXT": XPBUTIPlainText,
++            @"text/plain": XPBUTIPlainText,
++            @"text/html": XPBUTIHTML,
++            @"text/rtf": XPBUTIRTF,
++            @"text/richtext": XPBUTIRTF,
++            @"application/rtf": XPBUTIRTF,
++            @"text/uri-list": XPBUTIFileURL,
++            @"image/png": XPBUTIPNG,
++            @"image/jpeg": XPBUTIJPEG,
++            @"image/tiff": XPBUTITIFF,
++            @"image/bmp": @"com.microsoft.bmp",
++            @"image/gif": @"com.compuserve.gif",
++        };
++    });
++    return map;
++}
++
++/* Targets that carry no content of their own, and toolkit-private targets. */
++static BOOL
++is_meta_target(NSString *target)
++{
++    static NSSet *meta;
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        meta = [NSSet setWithArray:@[ @"TARGETS", @"TIMESTAMP", @"MULTIPLE", @"SAVE_TARGETS",
++                                      @"DELETE", @"INSERT_SELECTION", @"INSERT_PROPERTY" ]];
++    });
++    return [meta containsObject:target] || ![target containsString:@"/"];
++}
++
++NSString *
++XPBUTIForTarget(NSString *target)
++{
++    NSString *uti = fixed_target_utis()[target];
++    if (uti)
++        return uti;
++
++    if (is_meta_target(target))
++        return nil;
++
++    /* Strip MIME parameters, such as a charset, before the lookup. */
++    NSString *mime = [[target componentsSeparatedByString:@";"].firstObject
++                      stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
++    CFStringRef found = UTTypeCreatePreferredIdentifierForTag(kUTTagClassMIMEType,
++                                                              (__bridge CFStringRef)mime, NULL);
++    NSString *result = CFBridgingRelease(found);
++
++    /* A dynamic UTI means that Launch Services does not know the type. */
++    if (!result || [result hasPrefix:@"dyn."])
++        return nil;
++    return result;
++}
++
++NSInteger
++XPBTargetPreference(NSString *target)
++{
++    static NSDictionary<NSString *, NSNumber *> *ranks;
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        ranks = @{
++            @"UTF8_STRING": @100,
++            @"text/plain;charset=utf-8": @90,
++            @"text/plain;charset=UTF-8": @90,
++            @"COMPOUND_TEXT": @50,
++            @"STRING": @40,
++            @"TEXT": @30,
++            @"text/plain": @20,
++            @"text/rtf": @60,
++            @"application/rtf": @50,
++            @"text/richtext": @40,
++        };
++    });
++    NSNumber *rank = ranks[target];
++    return rank ? rank.integerValue : 10;
++}
++
++NSDictionary<NSString *, NSString *> *
++XPBChooseTargets(NSArray<NSString *> *targets)
++{
++    NSMutableDictionary<NSString *, NSString *> *chosen = [NSMutableDictionary dictionary];
++
++    for (NSString *target in targets) {
++        NSString *uti = XPBUTIForTarget(target);
++        if (!uti)
++            continue;
++
++        NSString *current = chosen[uti];
++        if (!current || XPBTargetPreference(target) > XPBTargetPreference(current))
++            chosen[uti] = target;
++    }
++    return chosen;
++}
++
++static BOOL
++is_image_uti(NSString *uti)
++{
++    return [uti isEqualToString:XPBUTIPNG] || [uti isEqualToString:XPBUTIJPEG] ||
++           [uti isEqualToString:XPBUTITIFF];
++}
++
++static BOOL
++has_url(NSArray<NSString *> *utis)
++{
++    return [utis containsObject:XPBUTIFileURL] || [utis containsObject:XPBUTIURL];
++}
++
++NSArray<NSString *> *
++XPBTargetsForUTIs(NSArray<NSString *> *utis)
++{
++    NSMutableOrderedSet<NSString *> *targets = [NSMutableOrderedSet orderedSet];
++
++    if ([utis containsObject:XPBUTIPlainText] || [utis containsObject:@"NSStringPboardType"]) {
++        [targets addObjectsFromArray:@[ @"UTF8_STRING", @"text/plain;charset=utf-8",
++                                        @"COMPOUND_TEXT", @"STRING", @"TEXT" ]];
++    }
++    if ([utis containsObject:XPBUTIHTML])
++        [targets addObject:@"text/html"];
++    if ([utis containsObject:XPBUTIRTF])
++        [targets addObject:@"text/rtf"];
++    if (has_url(utis))
++        [targets addObject:@"text/uri-list"];
++
++    for (NSString *uti in utis) {
++        if (is_image_uti(uti)) {
++            [targets addObject:@"image/png"];
++            [targets addObject:@"image/jpeg"];
++        }
++    }
++    if ([utis containsObject:XPBUTITIFF])
++        [targets addObject:@"image/tiff"];
++
++    /* Any other type that has a MIME tag goes over as it is. */
++    for (NSString *uti in utis) {
++        if ([uti isEqualToString:XPBStampType] || [uti isEqualToString:XPBSentinelType])
++            continue;
++        NSString *mime = CFBridgingRelease(UTTypeCopyPreferredTagWithClass((__bridge CFStringRef)uti,
++                                                                           kUTTagClassMIMEType));
++        if (mime && [XPBUTIForTarget(mime) isEqualToString:uti])
++            [targets addObject:mime];
++    }
++    return targets.array;
++}
++
++XPBConversion
++XPBConversionForTarget(NSString *target, NSArray<NSString *> *utis, NSString **sourceUTI)
++{
++    BOOL text = [utis containsObject:XPBUTIPlainText];
++    NSString *textUTI = text ? XPBUTIPlainText : @"NSStringPboardType";
++
++    *sourceUTI = nil;
++
++    if (text || [utis containsObject:@"NSStringPboardType"]) {
++        *sourceUTI = textUTI;
++        /* ICCCM lets the owner pick the encoding for TEXT. GTK and Qt answer with UTF-8. */
++        if ([target isEqualToString:@"UTF8_STRING"] || [target isEqualToString:@"TEXT"] ||
++            [target isEqualToString:@"text/plain;charset=utf-8"] ||
++            [target isEqualToString:@"text/plain;charset=UTF-8"])
++            return XPBConversionUTF8;
++        if ([target isEqualToString:@"STRING"])
++            return XPBConversionLatin1;
++        if ([target isEqualToString:@"COMPOUND_TEXT"])
++            return XPBConversionCompoundText;
++        *sourceUTI = nil;
++    }
++
++    if ([target isEqualToString:@"text/uri-list"]) {
++        if (!has_url(utis))
++            return XPBConversionNone;
++        *sourceUTI = [utis containsObject:XPBUTIFileURL] ? XPBUTIFileURL : XPBUTIURL;
++        return XPBConversionURIList;
++    }
++
++    if ([target isEqualToString:@"image/png"] || [target isEqualToString:@"image/jpeg"]) {
++        NSString *exact = [target isEqualToString:@"image/png"] ? XPBUTIPNG : XPBUTIJPEG;
++        if ([utis containsObject:exact]) {
++            *sourceUTI = exact;
++            return XPBConversionRaw;
++        }
++        for (NSString *uti in @[ XPBUTITIFF, XPBUTIPNG, XPBUTIJPEG ]) {
++            if ([utis containsObject:uti]) {
++                *sourceUTI = uti;
++                return [exact isEqualToString:XPBUTIPNG] ? XPBConversionPNG : XPBConversionJPEG;
++            }
++        }
++        return XPBConversionNone;
++    }
++
++    NSString *uti = XPBUTIForTarget(target);
++    if (uti && [utis containsObject:uti]) {
++        *sourceUTI = uti;
++        return XPBConversionRaw;
++    }
++    return XPBConversionNone;
++}
++
++NSData *
++XPBUTF8FromTargetData(NSString *target, NSData *data)
++{
++    NSStringEncoding encoding;
++
++    if ([target isEqualToString:@"UTF8_STRING"] || [target hasPrefix:@"text/plain;charset=utf-8"] ||
++        [target hasPrefix:@"text/plain;charset=UTF-8"] || [target isEqualToString:@"text/plain"])
++        encoding = NSUTF8StringEncoding;
++    else if ([target isEqualToString:@"STRING"])
++        encoding = NSISOLatin1StringEncoding;
++    else
++        return nil;
++
++    NSString *string = [[NSString alloc] initWithData:data encoding:encoding];
++    if (!string && encoding == NSUTF8StringEncoding) {
++        /* An owner that labels Latin-1 as UTF-8 still gives readable text. */
++        string = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
++    }
++    return [string dataUsingEncoding:NSUTF8StringEncoding];
++}
++
++NSData *
++XPBLatin1FromUTF8(NSData *utf8)
++{
++    NSString *string = [[NSString alloc] initWithData:utf8 encoding:NSUTF8StringEncoding];
++    if (!string)
++        return [NSData data];
++
++    NSMutableData *out = [NSMutableData dataWithCapacity:string.length];
++    NSUInteger length = string.length;
++
++    for (NSUInteger i = 0; i < length; i++) {
++        unichar c = [string characterAtIndex:i];
++        uint8_t byte = c < 0x100 ? (uint8_t)c : '?';
++
++        /* A surrogate pair is one character, so it becomes one '?'. */
++        if (CFStringIsSurrogateHighCharacter(c) && i + 1 < length &&
++            CFStringIsSurrogateLowCharacter([string characterAtIndex:i + 1]))
++            i++;
++        [out appendBytes:&byte length:1];
++    }
++    return out;
++}
++
++NSArray<NSString *> *
++XPBParseURIList(NSData *data)
++{
++    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
++    NSMutableArray<NSString *> *uris = [NSMutableArray array];
++
++    if (!text)
++        return uris;
++
++    for (NSString *raw in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
++        NSString *line = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
++        if (line.length == 0 || [line hasPrefix:@"#"])
++            continue;
++        [uris addObject:line];
++    }
++    return uris;
++}
++
++NSData *
++XPBMakeURIList(NSArray<NSString *> *uris)
++{
++    NSMutableString *text = [NSMutableString string];
++
++    for (NSString *uri in uris)
++        [text appendFormat:@"%@\r\n", uri];
++    return [text dataUsingEncoding:NSUTF8StringEncoding];
++}
++
++NSString *
++XPBUTIForURIString(NSString *uri)
++{
++    return [uri.lowercaseString hasPrefix:@"file:"] ? XPBUTIFileURL : XPBUTIURL;
++}
++
++NSString *
++XPBHostIdentity(void)
++{
++    static NSString *identity;
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        char session[64] = "";
++        size_t size = sizeof(session);
++
++        /* Per boot, not persisted, so that the stamp does not track the user across boots. */
++        if (sysctlbyname("kern.bootsessionuuid", session, &size, NULL, 0) != 0 || size == 0) {
++            identity = [NSString stringWithFormat:@"pid-%d:%u", getpid(), getuid()];
++            return;
++        }
++        session[sizeof(session) - 1] = '\0';
++        identity = [NSString stringWithFormat:@"%s:%u", session, getuid()];
++    });
++    return identity;
++}
++
++NSData *
++XPBMakeStamp(NSString *selection, unsigned long time)
++{
++    NSDictionary *stamp = @{
++        @"identity": XPBHostIdentity(),
++        @"origin": @"x11",
++        @"selection": selection,
++        @"time": @(time),
++    };
++    return [NSPropertyListSerialization dataWithPropertyList:stamp
++                                                      format:NSPropertyListBinaryFormat_v1_0
++                                                     options:0
++                                                       error:NULL];
++}
++
++XPBContentPolicy
++XPBContentPolicyForTypes(NSArray<NSString *> *types)
++{
++    /*
++     * See https://nspasteboard.org for the markers. Universal Clipboard content is allowed: X11 does not send it on, so
++     * it cannot form a loop.
++     */
++    static NSSet *transient, *concealed;
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        transient = [NSSet setWithArray:@[ @"org.nspasteboard.TransientType",
++                                           @"org.nspasteboard.AutoGeneratedType",
++                                           @"de.petermaurer.TransientPasteboardType",
++                                           @"com.typeit4me.clipping",
++                                           @"Pasteboard generator type" ]];
++        concealed = [NSSet setWithArray:@[ @"org.nspasteboard.ConcealedType",
++                                           @"com.agilebits.onepassword" ]];
++    });
++
++    for (NSString *type in types) {
++        if ([transient containsObject:type])
++            return XPBContentTransient;
++    }
++    for (NSString *type in types) {
++        if ([concealed containsObject:type])
++            return XPBContentConcealed;
++    }
++    return XPBContentAllowed;
++}
+-- 
+2.54.0 (Apple Git-156)
+
