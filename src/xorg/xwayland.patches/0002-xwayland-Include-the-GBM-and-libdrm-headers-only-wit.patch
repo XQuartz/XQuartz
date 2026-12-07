@@ -1,0 +1,54 @@
+From e9e37f41d8267bbe85e911a329da9763668425a0 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Sun, 6 Dec 2026 21:34:40 -0800
+Subject: [PATCH 2/4] xwayland: Include the GBM and libdrm headers only with
+ glamor
+
+xwayland-glamor.h and xwayland-window-buffers.c included xf86drm.h and xwayland-glamor-gbm.h without a condition.
+Those headers come from libdrm and GBM, which only the glamor backend uses.
+
+Include them only when XWL_HAS_GLAMOR is set, so a build without glamor needs neither library.
+
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ hw/xwayland/xwayland-glamor.h         | 4 ++++
+ hw/xwayland/xwayland-window-buffers.c | 2 +-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/hw/xwayland/xwayland-glamor.h b/hw/xwayland/xwayland-glamor.h
+index 0a20e590d..96aaaab48 100644
+--- a/hw/xwayland/xwayland-glamor.h
++++ b/hw/xwayland/xwayland-glamor.h
+@@ -31,10 +31,14 @@
+ #include <sys/types.h>
+ 
+ #include <wayland-client.h>
++#ifdef XWL_HAS_GLAMOR
+ #include <xf86drm.h>
++#endif
+ 
+ #include "xwayland-types.h"
++#ifdef XWL_HAS_GLAMOR
+ #include "xwayland-glamor-gbm.h"
++#endif
+ #include "dri3.h"
+ 
+ typedef enum _xwl_glamor_mode_flags{
+diff --git a/hw/xwayland/xwayland-window-buffers.c b/hw/xwayland/xwayland-window-buffers.c
+index 246bf075b..4c43febe8 100644
+--- a/hw/xwayland/xwayland-window-buffers.c
++++ b/hw/xwayland/xwayland-window-buffers.c
+@@ -31,9 +31,9 @@
+ #include "xwayland-window.h"
+ #include "xwayland-pixmap.h"
+ #include "xwayland-screen.h"
+-#include "xwayland-glamor-gbm.h"
+ #include "xwayland-window-buffers.h"
+ #ifdef XWL_HAS_GLAMOR
++#include "xwayland-glamor-gbm.h"
+ #include "glamor.h"
+ #endif
+ #include "dri3.h"
+-- 
+2.54.0 (Apple Git-156)
+

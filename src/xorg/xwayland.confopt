@@ -1,0 +1,13 @@
+-Dxwayland=true \
+-Dxorg=false \
+-Dxephyr=false \
+-Dxnest=false \
+-Dxvfb=false \
+-Dxquartz=false \
+-Dglamor=false \
+-Dpciaccess=false \
+-Dint10=false \
+-Ddocs=false \
+-Ddevel-docs=false \
+-Ddocs-pdf=false \
+-Ddefault_font_path=${FONTPATH}

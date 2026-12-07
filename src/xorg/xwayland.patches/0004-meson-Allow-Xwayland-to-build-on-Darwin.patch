@@ -1,0 +1,31 @@
+From 29558f81720a9298d02b3a003671edf2740127ba Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Sun, 6 Dec 2026 21:34:40 -0800
+Subject: [PATCH 4/4] meson: Allow Xwayland to build on Darwin
+
+The build excluded Darwin from Xwayland. With the libdrm, GBM and linux/input.h dependencies now optional, Xwayland
+builds on macOS with glamor turned off and runs rootless against a Wayland compositor there.
+
+Remove Darwin from the exclusion. Windows stays excluded.
+
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ meson.build | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/meson.build b/meson.build
+index 7a66792a4..74561d873 100644
+--- a/meson.build
++++ b/meson.build
+@@ -217,7 +217,7 @@ xorgsdkdir = get_option('prefix') / get_option('includedir') / 'xorg'
+ libxcvt_dep = dependency('libxcvt', fallback: ['libxcvt', 'libxcvt_dep'], required: build_xorg)
+ 
+ build_xwayland = false
+-if (host_machine.system() not in ['darwin', 'windows'] and
++if (host_machine.system() != 'windows' and
+     get_option('xwayland') != 'false')
+     xwayland_required = get_option('xwayland') == 'true'
+     build_glamor = glamor_option in ['true', 'auto']
+-- 
+2.54.0 (Apple Git-156)
+

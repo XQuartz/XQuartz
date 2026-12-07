@@ -1173,6 +1173,9 @@ do_meson_build src/cairo LIB
 
 do_meson_build src/xkeyboard-config LIB
 
+do_meson_build src/wayland-protocols EXEC
+do_meson_build src/xorg/xwayland EXEC
+
 do_meson_build src/xorg/xserver EXEC
 do_autotools_build src/xorg/driver/xf86-input-void EXEC
 do_autotools_build src/xorg/driver/xf86-video-dummy EXEC
