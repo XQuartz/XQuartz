@@ -1,0 +1,928 @@
+From 6b42a68daa7ec1d421669cf3937451a7a6733c63 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Fri, 11 Dec 2026 10:29:32 -0800
+Subject: [PATCH 4/4] glx/apple: Mask the OpenGL surface layer with the visible
+ region of the window
+
+On macOS 26 and later, SkyLight does not apply the shape of an OpenGL surface to its layer, so a GLX window covers its
+X11 children. The layer is in this process, so libGL can mask it.
+
+libGL now asks the server for shape events. It finds the layer of each surface after each bind, and sets a mask from
+the last region when a region arrives or the layer changes. Before macOS 26, or with an older server, nothing changes.
+
+Closes: https://github.com/XQuartz/XQuartz/issues/505
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/apple/apple_glx.c              |  38 +-
+ src/glx/apple/apple_glx.h              |   2 +-
+ src/glx/apple/apple_glx_context.c      |  24 +-
+ src/glx/apple/apple_glx_drawable.h     |   5 +
+ src/glx/apple/apple_glx_surface.c      |  20 +
+ src/glx/apple/apple_glx_surface_mask.h |  40 ++
+ src/glx/apple/apple_glx_surface_mask.m | 569 +++++++++++++++++++++++++
+ src/glx/apple/meson.build              |   8 +-
+ src/glx/applegl_glx.c                  |   2 +-
+ 9 files changed, 688 insertions(+), 20 deletions(-)
+ create mode 100644 src/glx/apple/apple_glx_surface_mask.h
+ create mode 100644 src/glx/apple/apple_glx_surface_mask.m
+
+diff --git a/src/glx/apple/apple_glx.c b/src/glx/apple/apple_glx.c
+index c010bdec25c..5267f3f17fe 100644
+--- a/src/glx/apple/apple_glx.c
++++ b/src/glx/apple/apple_glx.c
+@@ -38,6 +38,7 @@
+ #include "appledri.h"
+ #include "apple_glx.h"
+ #include "apple_glx_context.h"
++#include "apple_glx_surface_mask.h"
+ #include "apple_cgl.h"
+ 
+ static bool initialized = false;
+@@ -61,6 +62,7 @@ surface_notify_handler(Display * dpy, unsigned int uid, int kind)
+    switch (kind) {
+    case AppleDRISurfaceNotifyDestroyed:
+       apple_glx_log_debug("%s: surface destroyed %u", __func__, uid);
++      apple_glx_surface_mask_forget(uid);
+       apple_glx_surface_destroy(uid);
+       break;
+ 
+@@ -99,6 +101,13 @@ apple_glx_os_workarounds_enabled(void)
+    return os_workarounds_enabled;
+ }
+ 
++static Bool
++surface_shape_handler(Display * dpy, unsigned int uid, unsigned int width, unsigned int height, int nboxes,
++                      const short *boxes)
++{
++   return apple_glx_surface_mask_set_shape(uid, width, height, nboxes, boxes) ? True : False;
++}
++
+ xp_client_id
+ apple_glx_get_client_id(void)
+ {
+@@ -127,30 +136,37 @@ apple_init_glx(Display * dpy)
+    if (!XAppleDRIQueryVersion(dpy, &major, &minor, &patch))
+       return true;
+ 
+-   if (initialized)
+-      return false;
++   if (!initialized) {
++      apple_glx_log_init();
+ 
+-   apple_glx_log_init();
++      apple_glx_log_info("Initializing libGL.");
+ 
+-   apple_glx_log_info("Initializing libGL.");
++      apple_cgl_init();
++      (void) apple_glx_get_client_id();
+ 
+-   apple_cgl_init();
+-   (void) apple_glx_get_client_id();
++      XAppleDRISetSurfaceNotifyHandler(surface_notify_handler);
++      XAppleDRISetSurfaceShapeHandler(surface_shape_handler);
+ 
+-   XAppleDRISetSurfaceNotifyHandler(surface_notify_handler);
++      /* This should really be per display. */
++      dri_event_base = eventBase;
++      initialized = true;
++   }
+ 
+-   /* This should really be per display. */
+-   dri_event_base = eventBase;
+-   initialized = true;
++   /* The server sends the visible region of each surface from AppleDRI 1.1 on. */
++   if ((major > 1 || (major == 1 && minor >= 1)) &&
++       apple_glx_os_workarounds_enabled() && apple_glx_surface_mask_enable())
++      XAppleDRISelectSurfaceShape(dpy, True);
+ 
+    return false;
+ }
+ 
+ void
+-apple_glx_swap_buffers(void *ptr)
++apple_glx_swap_buffers(Display * dpy, void *ptr)
+ {
+    struct apple_glx_context *ac = ptr;
+ 
++   XAppleDRIResendSurfaceShape(dpy);
++
+    apple_cgl.flush_drawable(ac->context_obj);
+ }
+ 
+diff --git a/src/glx/apple/apple_glx.h b/src/glx/apple/apple_glx.h
+index 701d1a45573..1132dd20ab3 100644
+--- a/src/glx/apple/apple_glx.h
++++ b/src/glx/apple/apple_glx.h
+@@ -42,7 +42,7 @@
+ xp_client_id apple_glx_get_client_id(void);
+ bool apple_glx_os_workarounds_enabled(void);
+ bool apple_init_glx(Display * dpy);
+-void apple_glx_swap_buffers(void *ptr);
++void apple_glx_swap_buffers(Display * dpy, void *ptr);
+ void apple_glx_waitx(Display * dpy, void *ptr);
+ int apple_get_dri_event_base(void);
+ 
+diff --git a/src/glx/apple/apple_glx_context.c b/src/glx/apple/apple_glx_context.c
+index 6e374b379b9..1508a596afb 100644
+--- a/src/glx/apple/apple_glx_context.c
++++ b/src/glx/apple/apple_glx_context.c
+@@ -314,6 +314,9 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+    CGLError cglerr;
+    bool same_drawable = false;
+ 
++   if (dpy != NULL)
++      XAppleDRIResendSurfaceShape(dpy);
++
+ #if 0
+    apple_glx_log_debug("%s: oldac %p ac %p drawable 0x%lx",
+                         __func__, (void *) oldac, (void *) ac, drawable);
+@@ -569,9 +572,11 @@ apple_glx_context_surface_changed(unsigned int uid, pthread_t caller)
+             apple_glx_log_debug("caller is the same thread for uid %u",
+                                  uid);
+ 
+-            xp_update_gl_context(ac->context_obj);
+-            /* Workaround for a macOS 26 bug.  See https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523 */
+-            apple_glx_surface_fix_position(&ac->drawable->types.surface, ac->context_obj);
++            /* Workarounds for macOS 26 bugs: SkyLight moves the surface to the window bottom after an update
++             * (https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523) and ignores the shape of the surface
++             * (https://github.com/XQuartz/XQuartz/issues/505).
++             */
++            apple_glx_surface_update_context(&ac->drawable->types.surface, ac->context_obj, true);
+          }
+          else {
+             ac->need_update = true;
+@@ -590,6 +595,9 @@ apple_glx_context_update(Display * dpy, void *ptr)
+ {
+    struct apple_glx_context *ac = ptr;
+ 
++   if (dpy != NULL)
++      XAppleDRIResendSurfaceShape(dpy);
++
+    if (NULL == ac->drawable && None != ac->last_surface_window) {
+       bool failed;
+ 
+@@ -604,10 +612,14 @@ apple_glx_context_update(Display * dpy, void *ptr)
+    }
+ 
+    if (ac->need_update) {
+-      xp_update_gl_context(ac->context_obj);
+-      /* Workaround for a macOS 26 bug.  See https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523 */
++      /* Workarounds for macOS 26 bugs: SkyLight moves the surface to the window bottom after an update
++       * (https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523) and ignores the shape of the surface
++       * (https://github.com/XQuartz/XQuartz/issues/505).
++       */
+       if (ac->drawable && APPLE_GLX_DRAWABLE_SURFACE == ac->drawable->type)
+-         apple_glx_surface_fix_position(&ac->drawable->types.surface, ac->context_obj);
++         apple_glx_surface_update_context(&ac->drawable->types.surface, ac->context_obj, false);
++      else
++         xp_update_gl_context(ac->context_obj);
+       ac->need_update = false;
+ 
+       apple_glx_log_debug("%s: updating context %p", __func__, ptr);
+diff --git a/src/glx/apple/apple_glx_drawable.h b/src/glx/apple/apple_glx_drawable.h
+index 66122ee9567..7c362a1951d 100644
+--- a/src/glx/apple/apple_glx_drawable.h
++++ b/src/glx/apple/apple_glx_drawable.h
+@@ -200,6 +200,11 @@ void apple_glx_surface_destroy(unsigned int uid);
+  */
+ void apple_glx_surface_fix_position(const struct apple_glx_surface *s, CGLContextObj context_obj);
+ 
++/* Call xp_update_gl_context(), mask the surface layer with the visible region of the window, and call
++ * apple_glx_surface_fix_position().  Set in_handler when the caller holds the display lock: the mask is then set later.
++ */
++void apple_glx_surface_update_context(const struct apple_glx_surface *s, CGLContextObj context_obj, bool in_handler);
++
+ /* Pbuffers */
+ 
+ /* Returns true if an error occurred. */
+diff --git a/src/glx/apple/apple_glx_surface.c b/src/glx/apple/apple_glx_surface.c
+index 1a59e3c383e..c30c7a5b3c8 100644
+--- a/src/glx/apple/apple_glx_surface.c
++++ b/src/glx/apple/apple_glx_surface.c
+@@ -33,6 +33,7 @@
+ #include "apple_glx.h"
+ #include "appledri.h"
+ #include "apple_glx_drawable.h"
++#include "apple_glx_surface_mask.h"
+ #include "apple_cgl.h"
+ 
+ static bool surface_make_current(struct apple_glx_context *ac,
+@@ -100,19 +101,34 @@ apple_glx_surface_fix_position(const struct apple_glx_surface *s, CGLContextObj
+    }
+ }
+ 
++void
++apple_glx_surface_update_context(const struct apple_glx_surface *s, CGLContextObj context_obj, bool in_handler)
++{
++   void *token = apple_glx_surface_mask_begin();
++
++   xp_update_gl_context(context_obj);
++   apple_glx_surface_mask_end(s->uid, token, in_handler);
++
++   /* Mask the layer before the flush in apple_glx_surface_fix_position() shows the frame. */
++   apple_glx_surface_fix_position(s, context_obj);
++}
++
+ static bool
+ surface_make_current(struct apple_glx_context *ac,
+                      struct apple_glx_drawable *d)
+ {
+    struct apple_glx_surface *s = &d->types.surface;
+    xp_error error;
++   void *token;
+ 
+    assert(APPLE_GLX_DRAWABLE_SURFACE == d->type);
+ 
+    apple_glx_log_debug("%s: ac->context_obj %p s->surface_id %u",
+                        __func__, (void *) ac->context_obj, s->surface_id);
+ 
++   token = apple_glx_surface_mask_begin();
+    error = xp_attach_gl_context(ac->context_obj, s->surface_id);
++   apple_glx_surface_mask_end(s->uid, token, false);
+ 
+    if (error) {
+       fprintf(stderr, "error: xp_attach_gl_context returned: %d\n", error);
+@@ -145,6 +161,8 @@ surface_destroy(Display * dpy, struct apple_glx_drawable *d)
+ 
+    apple_glx_log_debug("%s: s->surface_id %u", __func__, s->surface_id);
+ 
++   apple_glx_surface_mask_forget(s->uid);
++
+    xp_error error = xp_destroy_surface(s->surface_id);
+ 
+    if (error) {
+@@ -189,6 +207,8 @@ create_surface(Display * dpy, int screen, struct apple_glx_drawable *d)
+    if (XAppleDRICreateSurface(dpy, screen, d->drawable, id, key, &s->uid)) {
+       xp_error error;
+ 
++      apple_glx_surface_mask_register(s->uid);
++
+       error = xp_import_surface(key, &s->surface_id);
+ 
+       if (error) {
+diff --git a/src/glx/apple/apple_glx_surface_mask.h b/src/glx/apple/apple_glx_surface_mask.h
+new file mode 100644
+index 00000000000..df6d05f1f80
+--- /dev/null
++++ b/src/glx/apple/apple_glx_surface_mask.h
+@@ -0,0 +1,40 @@
++/*
++ * Copyright (c) 2026 Apple Inc.
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef APPLE_GLX_SURFACE_MASK_H
++#define APPLE_GLX_SURFACE_MASK_H
++
++#include <stdbool.h>
++
++/* Workaround for a macOS 26 bug.  See https://github.com/XQuartz/XQuartz/issues/505
++ *
++ * SkyLight on macOS 26 and later does not apply the shape of an OpenGL surface to its layer, so the surface covers the
++ * X11 children of its window.  The layer is in this process, so libGL masks it with the visible region that the X
++ * server sends.
++ */
++
++/* Return true and turn the mask on when the macOS release needs it.  Else the other functions do nothing. */
++bool apple_glx_surface_mask_enable(void);
++
++/* Create the entry of a new surface. */
++void apple_glx_surface_mask_register(unsigned int uid);
++
++/* Keep the visible region of a surface and mask its layer.  nboxes is -1 for an unknown region.  Return false when
++ * the region was not kept.
++ */
++bool apple_glx_surface_mask_set_shape(unsigned int uid, unsigned int width, unsigned int height, int nboxes,
++                                      const short *boxes);
++
++/* Remove the entry and the pending region of a surface. */
++void apple_glx_surface_mask_forget(unsigned int uid);
++
++/* Put begin before and end after each call that binds a surface, on the same thread.  end finds the layer of the
++ * surface and masks it.  No Xlib call can come between them.  Set in_handler when the caller holds the display lock:
++ * end then masks later, on another thread.
++ */
++void *apple_glx_surface_mask_begin(void);
++void apple_glx_surface_mask_end(unsigned int uid, void *token, bool in_handler);
++
++#endif
+diff --git a/src/glx/apple/apple_glx_surface_mask.m b/src/glx/apple/apple_glx_surface_mask.m
+new file mode 100644
+index 00000000000..5f92456d49b
+--- /dev/null
++++ b/src/glx/apple/apple_glx_surface_mask.m
+@@ -0,0 +1,569 @@
++/*
++ * Copyright (c) 2026 Apple Inc.
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <dispatch/dispatch.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#import <Foundation/Foundation.h>
++#import <QuartzCore/QuartzCore.h>
++
++#include "appledri.h"
++#include "apple_glx_log.h"
++#include "apple_glx_surface_mask.h"
++
++/* SkyLight has no public map from a surface to its layer.  It puts the layer of each bound surface, with this name,
++ * under a root layer with this name, in a CAContext of this process.  CAContext is SPI, so look it up at run time.
++ */
++#define SURFACE_ROOT_NAME  @"Client-side CGSSurface-Above Root"
++#define SURFACE_LAYER_NAME @"kCGSAcceleratedSurfaceType_metalLayer"
++
++@protocol AppleGLXCAContextClass
+++ (NSArray *)allContexts;
++@end
++
++@protocol AppleGLXCAContext
++- (CALayer *)layer;
++@end
++
++/* Regions for surfaces that have no entry yet.  The handler can get the region before the thread that creates the
++ * surface registers it.
++ */
++#define RING_SIZE 4
++
++struct mask_region
++{
++   bool valid;                  /* false: no region yet */
++   bool known;                  /* false: unknown region, no mask */
++   unsigned int width, height;
++   int nboxes;
++   short *boxes;                /* nboxes groups of x1, y1, x2, y2, y down */
++};
++
++struct mask_entry
++{
++   struct mask_entry *next;
++   unsigned int uid;
++   struct mask_region region;
++   uint64_t generation;         /* goes up with each new region */
++   CALayer *layer;              /* retained */
++   CALayer *masked_layer;       /* retained, the layer of the last mask */
++   uint64_t mask_generation;    /* the region of the last mask */
++};
++
++struct mask_pending
++{
++   bool used;
++   unsigned int uid;
++   uint64_t age;
++   struct mask_region region;
++};
++
++/* Lock order: the display lock, context_lock, layer_lock, mask_lock.
++ * layer_lock keeps a bind on another thread out of the layer diff in end.
++ * mask_lock guards the entries and the ring.  No other lock is taken and no object is freed while it is held.
++ * apply_queue runs every apply_mask, so its order is the order of the commits.  The queue takes mask_lock and no
++ * Xlib lock.  The notify handler holds the display lock and must not wait for a commit, so it only queues the block.
++ */
++static pthread_mutex_t layer_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_mutex_t mask_lock = PTHREAD_MUTEX_INITIALIZER;
++static dispatch_queue_t apply_queue;
++
++static bool in_use;
++static struct mask_entry *entries;
++static struct mask_pending ring[RING_SIZE];
++static uint64_t ring_age;
++static bool ring_evicted;       /* a region of an unregistered surface was evicted */
++static bool missing_logged;
++
++static bool
++mask_in_use(void)
++{
++   return __atomic_load_n(&in_use, __ATOMIC_ACQUIRE);
++}
++
++bool
++apple_glx_surface_mask_enable(void)
++{
++   if (@available(macOS 26.0, *)) {
++      /* One queue for all displays: enable runs once for each display. */
++      static dispatch_once_t queue_once;
++      dispatch_once(&queue_once, ^{
++         apply_queue = dispatch_queue_create("org.xquartz.glx.surface-mask", DISPATCH_QUEUE_SERIAL);
++      });
++      if (apply_queue == NULL)
++         return false;
++      __atomic_store_n(&in_use, true, __ATOMIC_RELEASE);
++      return true;
++   }
++
++   return false;
++}
++
++static struct mask_entry *
++find_entry(unsigned int uid)
++{
++   struct mask_entry *e;
++
++   for (e = entries; e != NULL; e = e->next) {
++      if (e->uid == uid)
++         return e;
++   }
++
++   return NULL;
++}
++
++/* Return true if an entry other than self tracks layer. */
++static bool
++is_tracked(CALayer *layer, const struct mask_entry *self)
++{
++   struct mask_entry *e;
++
++   for (e = entries; e != NULL; e = e->next) {
++      if (e != self && e->layer == layer)
++         return true;
++   }
++
++   return false;
++}
++
++static void
++region_free(struct mask_region *r)
++{
++   free(r->boxes);
++   memset(r, 0, sizeof(*r));
++}
++
++/* Return false if the copy fails.  The region is then unknown. */
++static bool
++region_copy(struct mask_region *r, unsigned int width, unsigned int height, int nboxes, const short *boxes)
++{
++   memset(r, 0, sizeof(*r));
++   r->valid = true;
++   r->width = width;
++   r->height = height;
++
++   if (nboxes < 0)
++      return true;
++
++   if (nboxes > 0) {
++      r->boxes = malloc((size_t) nboxes * 4 * sizeof(short));
++      if (r->boxes == NULL)
++         return false;
++      memcpy(r->boxes, boxes, (size_t) nboxes * 4 * sizeof(short));
++   }
++
++   r->known = true;
++   r->nboxes = nboxes;
++   return true;
++}
++
++/* Return an autoreleased mask for the region, or nil for no mask. */
++static CALayer *
++make_mask(const struct mask_region *r)
++{
++   CAShapeLayer *mask;
++   CGMutablePathRef path;
++   int i;
++
++   if (!r->known)
++      return nil;
++
++   if (r->nboxes == 1 && r->boxes[0] == 0 && r->boxes[1] == 0 &&
++       r->boxes[2] == (int) r->width && r->boxes[3] == (int) r->height)
++      return nil;
++
++   mask = [CAShapeLayer layer];
++   mask.frame = CGRectMake(0, 0, r->width, r->height);
++
++   /* The boxes do not overlap, so the non-zero fill rule gives their union.  Layer coordinates are y up. */
++   path = CGPathCreateMutable();
++   for (i = 0; i < r->nboxes; i++) {
++      const short *b = &r->boxes[i * 4];
++
++      CGPathAddRect(path, NULL, CGRectMake(b[0], (CGFloat) r->height - b[3], b[2] - b[0], b[3] - b[1]));
++   }
++   mask.path = path;
++   CGPathRelease(path);
++
++   return mask;
++}
++
++/* Set the mask of the tracked layer from the last region, unless the layer already has it.  The mask uses the size
++ * from the server, because layer.bounds can lag after a resize.  The thread can have no run loop, so flush the
++ * transaction.
++ */
++static void
++apply_mask(unsigned int uid)
++{
++   struct mask_entry *e;
++   struct mask_region r;
++   CALayer *layer = nil, *old = nil;
++   uint64_t generation = 0;
++   bool copy_failed = false;
++
++   memset(&r, 0, sizeof(r));
++
++   pthread_mutex_lock(&mask_lock);
++   e = find_entry(uid);
++   if (e != NULL && e->region.valid && e->layer != nil &&
++       (e->layer != e->masked_layer || e->generation != e->mask_generation)) {
++      generation = e->generation;
++      r = e->region;
++      r.boxes = NULL;
++      if (r.known && r.nboxes > 0)
++         r.boxes = malloc((size_t) r.nboxes * 4 * sizeof(short));
++      if (r.boxes != NULL)
++         memcpy(r.boxes, e->region.boxes, (size_t) r.nboxes * 4 * sizeof(short));
++      if (r.boxes != NULL || !r.known || r.nboxes == 0)
++         layer = [e->layer retain];
++      else
++         copy_failed = true;
++   }
++   pthread_mutex_unlock(&mask_lock);
++
++   /* The server does not send the region again unless the client asks. */
++   if (copy_failed) {
++      apple_glx_log_error("%s: out of memory, uid %u", __func__, uid);
++      XAppleDRIRequestSurfaceShapeResend();
++   }
++
++   if (layer != nil) {
++      @autoreleasepool {
++         [CATransaction begin];
++         [CATransaction setDisableActions:YES];
++         layer.mask = make_mask(&r);
++         [CATransaction commit];
++         [CATransaction flush];
++      }
++
++      pthread_mutex_lock(&mask_lock);
++      e = find_entry(uid);
++      if (e != NULL) {
++         old = e->masked_layer;
++         e->masked_layer = [layer retain];
++         e->mask_generation = generation;
++      }
++      pthread_mutex_unlock(&mask_lock);
++
++      apple_glx_log_debug("%s: uid %u generation %llu boxes %d", __func__, uid,
++                          (unsigned long long) generation, r.known ? r.nboxes : -1);
++
++      [old release];
++      [layer release];
++   }
++
++   free(r.boxes);
++}
++
++/* Run apply_mask on apply_queue, so that the serial queue orders the commits.  The notify handler holds the display
++ * lock and does not wait.  The generations keep a late block from undoing a newer mask.
++ */
++static void
++apply_mask_on_queue(unsigned int uid, bool wait)
++{
++   void (^block)(void) = ^{
++      @autoreleasepool {
++         apply_mask(uid);
++      }
++   };
++
++   if (wait)
++      dispatch_sync(apply_queue, block);
++   else
++      dispatch_async(apply_queue, block);
++}
++
++void
++apple_glx_surface_mask_register(unsigned int uid)
++{
++   struct mask_entry *e;
++   bool lost;
++   int i;
++
++   if (!mask_in_use())
++      return;
++
++   e = calloc(1, sizeof(*e));
++   if (e == NULL)
++      return;
++   e->uid = uid;
++
++   pthread_mutex_lock(&mask_lock);
++   if (find_entry(uid) != NULL) {
++      pthread_mutex_unlock(&mask_lock);
++      free(e);
++      return;
++   }
++
++   for (i = 0; i < RING_SIZE; i++) {
++      if (ring[i].used && ring[i].uid == uid) {
++         e->region = ring[i].region;
++         e->generation = 1;
++         memset(&ring[i], 0, sizeof(ring[i]));
++      }
++   }
++
++   /* An eviction can have dropped the region of this surface.  Ask again only now that a surface needs it. */
++   lost = !e->region.valid && ring_evicted;
++   if (lost)
++      ring_evicted = false;
++
++   e->next = entries;
++   entries = e;
++   pthread_mutex_unlock(&mask_lock);
++
++   if (lost)
++      XAppleDRIRequestSurfaceShapeResend();
++}
++
++bool
++apple_glx_surface_mask_set_shape(unsigned int uid, unsigned int width, unsigned int height, int nboxes,
++                                 const short *boxes)
++{
++   struct mask_entry *e;
++   struct mask_region r, old;
++   bool kept, found = false;
++   int i, slot = -1;
++
++   if (!mask_in_use())
++      return true;
++
++   /* The server does not send this region again, so a failed copy asks for a resend. */
++   kept = region_copy(&r, width, height, nboxes, boxes);
++
++   pthread_mutex_lock(&mask_lock);
++   e = find_entry(uid);
++   if (e != NULL) {
++      old = e->region;
++      e->region = r;
++      e->generation++;
++      found = true;
++   }
++   else {
++      for (i = 0; i < RING_SIZE && slot < 0; i++) {
++         if (ring[i].used && ring[i].uid == uid)
++            slot = i;
++      }
++      for (i = 0; i < RING_SIZE && slot < 0; i++) {
++         if (!ring[i].used)
++            slot = i;
++      }
++      if (slot < 0) {
++         slot = 0;
++         for (i = 1; i < RING_SIZE; i++) {
++            if (ring[i].age < ring[slot].age)
++               slot = i;
++         }
++         if (ring[slot].region.valid)
++            ring_evicted = true;
++      }
++      old = ring[slot].region;
++      ring[slot].used = true;
++      ring[slot].uid = uid;
++      ring[slot].age = ++ring_age;
++      ring[slot].region = r;
++   }
++   pthread_mutex_unlock(&mask_lock);
++
++   region_free(&old);
++
++   if (!kept)
++      apple_glx_log_debug("%s: lost a region, uid %u", __func__, uid);
++
++   /* The region can come after the bind, so mask the tracked layer.  This runs in the notify handler. */
++   if (found)
++      apply_mask_on_queue(uid, false);
++
++   return kept;
++}
++
++void
++apple_glx_surface_mask_forget(unsigned int uid)
++{
++   struct mask_entry *e = NULL, **p;
++   struct mask_region pending[RING_SIZE];
++   int i, npending = 0;
++
++   if (!mask_in_use())
++      return;
++
++   pthread_mutex_lock(&mask_lock);
++   for (p = &entries; *p != NULL; p = &(*p)->next) {
++      if ((*p)->uid == uid) {
++         e = *p;
++         *p = e->next;
++         break;
++      }
++   }
++   for (i = 0; i < RING_SIZE; i++) {
++      if (ring[i].used && ring[i].uid == uid) {
++         pending[npending++] = ring[i].region;
++         memset(&ring[i], 0, sizeof(ring[i]));
++      }
++   }
++   pthread_mutex_unlock(&mask_lock);
++
++   for (i = 0; i < npending; i++)
++      region_free(&pending[i]);
++
++   if (e != NULL) {
++      [e->layer release];
++      [e->masked_layer release];
++      region_free(&e->region);
++      free(e);
++   }
++}
++
++/* Return the surface layers of this process in a retained set, or nil. */
++static NSMutableSet *
++surface_layers(void)
++{
++   NSMutableSet *layers = [[NSMutableSet alloc] init];
++   Class cls = NSClassFromString(@"CAContext");
++
++   if (layers == nil || cls == Nil || ![cls respondsToSelector:@selector(allContexts)])
++      return layers;
++
++   @autoreleasepool {
++      for (id context in [(Class<AppleGLXCAContextClass>) cls allContexts]) {
++         CALayer *root;
++
++         if (![context respondsToSelector:@selector(layer)])
++            continue;
++
++         root = [(id<AppleGLXCAContext>) context layer];
++         if (![root.name isEqualToString:SURFACE_ROOT_NAME])
++            continue;
++
++         for (CALayer *layer in root.sublayers) {
++            if ([layer.name isEqualToString:SURFACE_LAYER_NAME])
++               [layers addObject:layer];
++         }
++      }
++   }
++
++   return layers;
++}
++
++void *
++apple_glx_surface_mask_begin(void)
++{
++   NSMutableSet *layers;
++
++   if (!mask_in_use())
++      return NULL;
++
++   pthread_mutex_lock(&layer_lock);
++
++   layers = surface_layers();
++   if (layers == nil)
++      pthread_mutex_unlock(&layer_lock);
++
++   return layers;
++}
++
++/* Find the layer of uid from the layers before and after the bind.  in_handler is true when the caller runs in the
++ * notify handler, with the display lock held:
++ * 1. The one new layer that no other surface tracks.
++ * 2. Else, if the tracked layer is gone, the one untracked layer with the size of the region.
++ * 3. Else the tracked layer.  A rebind and an order-in keep the layer object.
++ */
++void
++apple_glx_surface_mask_end(unsigned int uid, void *token, bool in_handler)
++{
++   NSSet *before = token;
++   NSMutableSet *after;
++   CALayer **layers = NULL, *chosen = nil, *old = nil;
++   CGSize *sizes = NULL;
++   bool *is_new = NULL, found = false, missing = false;
++   NSUInteger count, i, n = 0, matches;
++   struct mask_entry *e;
++
++   if (token == NULL)
++      return;
++
++   @autoreleasepool {
++      /* Read the layers here, so that no Core Animation call runs under mask_lock. */
++      after = surface_layers();
++      count = [after count];
++      if (count > 0) {
++         layers = calloc(count, sizeof(*layers));
++         sizes = calloc(count, sizeof(*sizes));
++         is_new = calloc(count, sizeof(*is_new));
++         if (layers != NULL && sizes != NULL && is_new != NULL) {
++            for (CALayer *layer in after) {
++               layers[n] = layer;
++               sizes[n] = layer.bounds.size;
++               is_new[n] = ![before containsObject:layer];
++               n++;
++            }
++         }
++      }
++
++      pthread_mutex_lock(&mask_lock);
++      e = find_entry(uid);
++      if (e != NULL) {
++         bool tracked_present = false;
++
++         found = true;
++
++         matches = 0;
++         for (i = 0; i < n; i++) {
++            if (layers[i] == e->layer)
++               tracked_present = true;
++            if (is_new[i] && !is_tracked(layers[i], e)) {
++               chosen = layers[i];
++               matches++;
++            }
++         }
++
++         if (matches != 1) {
++            chosen = nil;
++            matches = 0;
++            if (!tracked_present && e->region.valid) {
++               for (i = 0; i < n; i++) {
++                  if (!is_tracked(layers[i], NULL) && sizes[i].width == e->region.width &&
++                      sizes[i].height == e->region.height) {
++                     chosen = layers[i];
++                     matches++;
++                  }
++               }
++               if (matches != 1)
++                  chosen = nil;
++            }
++         }
++
++         if (chosen != nil && chosen != e->layer) {
++            old = e->layer;
++            e->layer = [chosen retain];
++         }
++
++         missing = e->region.valid && e->layer == nil;
++      }
++      pthread_mutex_unlock(&mask_lock);
++
++      [old release];
++      free(layers);
++      free(sizes);
++      free(is_new);
++      [after release];
++      [before release];
++
++      pthread_mutex_unlock(&layer_lock);
++   }
++
++   if (missing && !__atomic_exchange_n(&missing_logged, true, __ATOMIC_RELAXED))
++      apple_glx_log_info("%s: no layer found for uid %u", __func__, uid);
++
++   /* The handler holds the display lock, so it must not commit.  The other callers bind on a GL thread, and mask
++    * before the next frame shows.
++    */
++   if (found) {
++      apply_mask_on_queue(uid, !in_handler);
++   }
++}
+diff --git a/src/glx/apple/meson.build b/src/glx/apple/meson.build
+index 39d3ba7e51c..ed706127d28 100644
+--- a/src/glx/apple/meson.build
++++ b/src/glx/apple/meson.build
+@@ -33,8 +33,13 @@ files_libappleglx = files(
+ dep_xplugin = null_dep
+ dep_coregraphics = null_dep
+ if with_dri_platform == 'apple'
++  # Only Darwin enables the Objective-C compiler, and src/glx/meson.build configures this directory on every platform.
++  files_libappleglx += files(
++    'apple_glx_surface_mask.h',
++    'apple_glx_surface_mask.m',
++  )
+   dep_xplugin = meson.get_compiler('c').find_library('Xplugin')
+-  dep_coregraphics = dependency('appleframeworks', modules : ['CoreGraphics'])
++  dep_coregraphics = dependency('appleframeworks', modules : ['CoreGraphics', 'Foundation', 'QuartzCore'])
+ endif
+ 
+ libappleglx = static_library(
+@@ -42,6 +47,7 @@ libappleglx = static_library(
+   [files_libappleglx, main_dispatch_h],
+   include_directories: [inc_mesa, inc_glx, inc_src, inc_include, inc_glapi, inc_gallium, inc_loader],
+   c_args: ['-DGL_SILENCE_DEPRECATION'],
++  objc_args: ['-DGL_SILENCE_DEPRECATION'],
+   dependencies: [dep_xext, dep_xplugin, dep_coregraphics],
+   gnu_symbol_visibility : 'hidden',
+   build_by_default: false,
+diff --git a/src/glx/applegl_glx.c b/src/glx/applegl_glx.c
+index b40fa23f0e5..7a4af3575da 100644
+--- a/src/glx/applegl_glx.c
++++ b/src/glx/applegl_glx.c
+@@ -127,7 +127,7 @@ applegl_swap_buffers(Display *dpy, GLXDrawable drawable)
+ 
+    if (gc != &dummyContext &&
+        apple_glx_is_current_drawable(dpy, gc->driContext, drawable))
+-      apple_glx_swap_buffers(gc->driContext);
++      apple_glx_swap_buffers(dpy, gc->driContext);
+    else
+       __glXSendError(dpy, GLXBadCurrentWindow, 0, X_GLXSwapBuffers, false);
+ }
+-- 
+2.54.0 (Apple Git-156)
+
