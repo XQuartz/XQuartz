@@ -1155,10 +1155,11 @@ do_cmake_build src/freeglut LIB
 # Manually build glxinfo and glxgears
 setup_environment EXEC ${ARCHS_EXEC}
 cd ${BASE_DIR}/src/mesa/demos/src/xdemos
-${CC} ${CPPFLAGS} ${CFLAGS} -c glxinfo.c
-${CC} ${CPPFLAGS} ${CFLAGS} -c glinfo_common.c
+${CC} ${CPPFLAGS} -I../util -I../glad/include ${CFLAGS} -c glxinfo.c
+${CC} ${CPPFLAGS} -I../util -I../glad/include ${CFLAGS} -c ../util/glinfo_common.c
+${CC} ${CPPFLAGS} -I../glad/include ${CFLAGS} -c ../glad/src/gl.c -o glad_gl.o
 ${CC} ${CPPFLAGS} ${CFLAGS} -c glxgears.c
-${CC} ${LDFLAGS} glxinfo.o glinfo_common.o -lGL -lX11 -o glxinfo
+${CC} ${LDFLAGS} glxinfo.o glinfo_common.o glad_gl.o -lGL -lX11 -o glxinfo
 ${CC} ${LDFLAGS} glxgears.o -lGL -lX11 -o glxgears
 
 sudo install -o root -g wheel -m 0755 -d ${DESTDIR}${PREFIX}/bin
