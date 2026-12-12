@@ -1,0 +1,79 @@
+From 37022bc8d44ded0ce0f1ab9f6cedc5241216839a Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Fri, 11 Dec 2026 15:10:15 -0800
+Subject: [PATCH 2/4] glx/apple: Add an environment switch to turn off the OS
+ workarounds
+
+The workaround for the macOS 26 surface placement bug has no upper OS version bound. Setting
+APPLEGL_DISABLE_OS_WORKAROUNDS turns it off, so we can test and validate newer OS versions without it. Later
+workarounds use the same switch.
+
+Fixes: f71656c6cd9d ("glx/apple: Work around SkyLight placing an OpenGL surface at the window bottom")
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/apple/apple_glx.c         | 21 +++++++++++++++++++++
+ src/glx/apple/apple_glx.h         |  1 +
+ src/glx/apple/apple_glx_surface.c |  2 +-
+ 3 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/src/glx/apple/apple_glx.c b/src/glx/apple/apple_glx.c
+index af90caa7708..c010bdec25c 100644
+--- a/src/glx/apple/apple_glx.c
++++ b/src/glx/apple/apple_glx.c
+@@ -78,6 +78,27 @@ surface_notify_handler(Display * dpy, unsigned int uid, int kind)
+    }
+ }
+ 
++static bool os_workarounds_enabled;
++
++static void
++os_workarounds_init(void)
++{
++   os_workarounds_enabled = getenv("APPLEGL_DISABLE_OS_WORKAROUNDS") == NULL;
++}
++
++/* The workarounds for OS bugs have no upper OS version bound.  Setting APPLEGL_DISABLE_OS_WORKAROUNDS in the
++ * environment turns them off.  This lets us test and validate newer OS versions without the workarounds.
++ */
++bool
++apple_glx_os_workarounds_enabled(void)
++{
++   static pthread_once_t once = PTHREAD_ONCE_INIT;
++
++   pthread_once(&once, os_workarounds_init);
++
++   return os_workarounds_enabled;
++}
++
+ xp_client_id
+ apple_glx_get_client_id(void)
+ {
+diff --git a/src/glx/apple/apple_glx.h b/src/glx/apple/apple_glx.h
+index c0aa764ffef..701d1a45573 100644
+--- a/src/glx/apple/apple_glx.h
++++ b/src/glx/apple/apple_glx.h
+@@ -40,6 +40,7 @@
+ #include "apple_glx_log.h"
+ 
+ xp_client_id apple_glx_get_client_id(void);
++bool apple_glx_os_workarounds_enabled(void);
+ bool apple_init_glx(Display * dpy);
+ void apple_glx_swap_buffers(void *ptr);
+ void apple_glx_waitx(Display * dpy, void *ptr);
+diff --git a/src/glx/apple/apple_glx_surface.c b/src/glx/apple/apple_glx_surface.c
+index 6f24f62a1bb..1a59e3c383e 100644
+--- a/src/glx/apple/apple_glx_surface.c
++++ b/src/glx/apple/apple_glx_surface.c
+@@ -77,7 +77,7 @@ extern CGError CGSGetWindowBounds(uint32_t cid, uint32_t wid, CGRect *bounds);
+ void
+ apple_glx_surface_fix_position(const struct apple_glx_surface *s, CGLContextObj context_obj)
+ {
+-   if (__builtin_available(macOS 26.0, *)) {
++   if (__builtin_available(macOS 26.0, *) && apple_glx_os_workarounds_enabled()) {
+       xp_client_id cid = apple_glx_get_client_id();
+       CGRect bounds, window_bounds;
+ 
+-- 
+2.54.0 (Apple Git-156)
+

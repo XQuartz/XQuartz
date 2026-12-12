@@ -1,0 +1,467 @@
+From 7132e3ab3bad9682cef6fa5899bb57ce848d44bd Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Fri, 11 Dec 2026 10:24:16 -0800
+Subject: [PATCH 3001/3003] xquartz: Keep one AppleDRI notifier per client and
+ surface
+
+A client got one notifier for each CreateSurface on a window, and the notifier stayed after the client closed. A new
+client in the same slot could then get the events of a surface that it did not create.
+
+DRICreateSurface now replaces a notifier with the same callback and data. AppleDRI counts the creates of each client
+per surface, removes the notifier at the last destroy of the client, and removes all notifiers of a client when it goes.
+A client can only destroy a surface that it created, and the references of a client that goes are released. Xplugin
+surface events run on the server thread, because the surface state is not thread safe.
+
+Assisted-by: Claude Code (Claude Sonnet 5.5)
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ hw/xquartz/darwinEvents.h  |   1 +
+ hw/xquartz/xpr/appledri.c  | 164 ++++++++++++++++++++++++++++++++++++-
+ hw/xquartz/xpr/dri.c       |  66 ++++++++++++++-
+ hw/xquartz/xpr/dri.h       |   9 ++
+ hw/xquartz/xpr/xprEvent.c  |   6 ++
+ hw/xquartz/xpr/xprScreen.c |  13 ++-
+ 6 files changed, 252 insertions(+), 7 deletions(-)
+
+diff --git a/hw/xquartz/darwinEvents.h b/hw/xquartz/darwinEvents.h
+index 964471314..f27cf0cc4 100644
+--- a/hw/xquartz/darwinEvents.h
++++ b/hw/xquartz/darwinEvents.h
+@@ -87,6 +87,7 @@ enum {
+     kXquartzWindowState,      // window visibility state has changed
+     kXquartzWindowMoved,      // window has moved on screen
+     kXquartzAccessibilityAction, // do an accessibility action on a managed window
++    kXquartzSurfaceNotify,    // a DRI surface changed or was destroyed (surface id, kind)
+ };
+ 
+ /* Send one of the above events to the server thread. */
+diff --git a/hw/xquartz/xpr/appledri.c b/hw/xquartz/xpr/appledri.c
+index 7b6f024ae..36af3c098 100644
+--- a/hw/xquartz/xpr/appledri.c
++++ b/hw/xquartz/xpr/appledri.c
+@@ -40,6 +40,8 @@
+ #include <dix-config.h>
+ #endif
+ 
++#include <limits.h>
++
+ #include <X11/X.h>
+ #include <X11/Xproto.h>
+ #include "misc.h"
+@@ -79,6 +81,89 @@ typedef struct _DRIEvent {
+     unsigned int mask;
+ } DRIEventRec;
+ 
++/* Per-client state. surfaces maps a surface id to the number of creates that the client did not destroy yet. */
++typedef struct {
++    x_hash_table *surfaces;
++} AppleDRIClientRec, *AppleDRIClientPtr;
++
++static DevPrivateKeyRec AppleDRIClientPrivKeyRec;
++#define AppleDRIClientPrivKey (&AppleDRIClientPrivKeyRec)
++static Bool AppleDRIClientPrivReady = FALSE;
++
++static AppleDRIClientPtr
++AppleDRIClientPriv(ClientPtr client)
++{
++    if (!AppleDRIClientPrivReady)
++        return NULL;
++    return dixGetPrivateAddr(&client->devPrivates, AppleDRIClientPrivKey);
++}
++
++static void
++AppleDRIClientAddSurface(ClientPtr client, xp_surface_id sid)
++{
++    AppleDRIClientPtr priv = AppleDRIClientPriv(client);
++    unsigned int count;
++
++    if (priv == NULL)
++        return;
++
++    if (priv->surfaces == NULL) {
++        priv->surfaces = x_hash_table_new(NULL, NULL, NULL, NULL);
++        if (priv->surfaces == NULL)
++            return;
++    }
++
++    count = x_cvt_vptr_to_uint(x_hash_table_lookup(priv->surfaces, x_cvt_uint_to_vptr(sid), NULL));
++
++    /* A saturated count never reaches 0, so the notifier stays until the surface or the client goes away. */
++    if (count < UINT_MAX)
++        count++;
++
++    x_hash_table_insert(priv->surfaces, x_cvt_uint_to_vptr(sid), x_cvt_uint_to_vptr(count));
++}
++
++/*
++ * Return FALSE if the client holds no create of the surface, so it cannot release a reference of another client.
++ * Set *last when this releases the last create of the client.
++ */
++static Bool
++AppleDRIClientRemoveSurface(ClientPtr client, xp_surface_id sid, Bool *last)
++{
++    AppleDRIClientPtr priv = AppleDRIClientPriv(client);
++    unsigned int count;
++
++    *last = FALSE;
++
++    if (priv == NULL || priv->surfaces == NULL || sid == 0)
++        return FALSE;
++
++    /* The table never stores 0, so 0 means no entry. A saturated count stays. */
++    count = x_cvt_vptr_to_uint(x_hash_table_lookup(priv->surfaces, x_cvt_uint_to_vptr(sid), NULL));
++    if (count == 0)
++        return FALSE;
++    if (count == UINT_MAX)
++        return TRUE;
++
++    if (--count == 0) {
++        x_hash_table_remove(priv->surfaces, x_cvt_uint_to_vptr(sid));
++        *last = TRUE;
++    }
++    else {
++        x_hash_table_insert(priv->surfaces, x_cvt_uint_to_vptr(sid), x_cvt_uint_to_vptr(count));
++    }
++
++    return TRUE;
++}
++
++static void
++AppleDRIClientForgetSurface(ClientPtr client, xp_surface_id sid)
++{
++    AppleDRIClientPtr priv = AppleDRIClientPriv(client);
++
++    if (priv != NULL && priv->surfaces != NULL)
++        x_hash_table_remove(priv->surfaces, x_cvt_uint_to_vptr(sid));
++}
++
+ /*ARGSUSED*/
+ static void
+ AppleDRIResetProc(ExtensionEntry* extEntry)
+@@ -182,16 +267,25 @@ surface_notify(void *_arg,
+ {
+     DRISurfaceNotifyArg *arg = _arg;
+     int client_index = (int)x_cvt_vptr_to_uint(data);
++    ClientPtr client;
+     xAppleDRINotifyEvent se;
+ 
+     if (client_index < 0 || client_index >= currentMaxClients)
+         return;
+ 
++    client = clients[client_index];
++    if (client == NULL || client->clientGone)
++        return;
++
++    if (arg->kind == AppleDRISurfaceNotifyDestroyed)
++        AppleDRIClientForgetSurface(client, arg->id);
++
++    memset(&se, 0, sizeof(se));
+     se.type = DRIEventBase + AppleDRISurfaceNotify;
+     se.kind = arg->kind;
+     se.arg = arg->id;
+     se.time = currentTime.milliseconds;
+-    WriteEventsToClient(clients[client_index], 1, (xEvent *)&se);
++    WriteEventsToClient(client, 1, (xEvent *)&se);
+ }
+ 
+ static int
+@@ -209,6 +303,11 @@ ProcAppleDRICreateSurface(ClientPtr client)
+     rep.length = 0;
+     rep.sequenceNumber = client->sequence;
+ 
++    if (stuff->screen >= screenInfo.numScreens) {
++        client->errorValue = stuff->screen;
++        return BadValue;
++    }
++
+     rc = dixLookupDrawable(&pDrawable, stuff->drawable, client, 0,
+                            DixReadAccess);
+     if (rc != Success)
+@@ -224,6 +323,8 @@ ProcAppleDRICreateSurface(ClientPtr client)
+         return BadValue;
+     }
+ 
++    AppleDRIClientAddSurface(client, sid);
++
+     rep.key_0 = key[0];
+     rep.key_1 = key[1];
+     rep.uid = sid;
+@@ -246,16 +347,35 @@ ProcAppleDRIDestroySurface(register ClientPtr client)
+     int rc;
+     REQUEST(xAppleDRIDestroySurfaceReq);
+     DrawablePtr pDrawable;
++    void (*notify)(void *, void *) = NULL;
++    void *notify_data = NULL;
++    Bool last;
+     REQUEST_SIZE_MATCH(xAppleDRIDestroySurfaceReq);
+ 
++    if (stuff->screen >= screenInfo.numScreens) {
++        client->errorValue = stuff->screen;
++        return BadValue;
++    }
++
+     rc = dixLookupDrawable(&pDrawable, stuff->drawable, client, 0,
+                            DixReadAccess);
+     if (rc != Success)
+         return rc;
+ 
++    /* A client can only release a surface that it created, and keeps its notifier until its last destroy. */
++    if (!AppleDRIClientRemoveSurface(client, DRIGetSurfaceID(pDrawable), &last)) {
++        client->errorValue = stuff->drawable;
++        return BadValue;
++    }
++
++    if (last) {
++        notify = surface_notify;
++        notify_data = x_cvt_uint_to_vptr(client->index);
++    }
++
+     if (!DRIDestroySurface(screenInfo.screens[stuff->screen],
+                            (Drawable)stuff->drawable,
+-                           pDrawable, NULL, NULL)) {
++                           pDrawable, notify, notify_data)) {
+         return BadValue;
+     }
+ 
+@@ -388,6 +508,8 @@ static void
+ SNotifyEvent(xAppleDRINotifyEvent *from,
+              xAppleDRINotifyEvent *to)
+ {
++    /* The dix reuses the buffer for swapped events, so clear the pads. */
++    memset(to, 0, sizeof(*to));
+     to->type = from->type;
+     to->kind = from->kind;
+     cpswaps(from->sequenceNumber, to->sequenceNumber);
+@@ -498,11 +620,49 @@ SProcAppleDRIDispatch(register ClientPtr client)
+     }
+ }
+ 
++static void
++release_client_surface(void *key, void *value, void *data)
++{
++    DRIReleaseSurface((xp_surface_id)x_cvt_vptr_to_uint(key), x_cvt_vptr_to_uint(value));
++}
++
++static void
++AppleDRIClientState(CallbackListPtr *pcbl, void *unused, void *calldata)
++{
++    ClientPtr client = ((NewClientInfoRec *)calldata)->client;
++    AppleDRIClientPtr priv;
++
++    if (client->clientState != ClientStateGone)
++        return;
++
++    /* A later client in the same slot must not get the events of these surfaces. */
++    DRIRemoveSurfaceNotifiers(surface_notify, x_cvt_uint_to_vptr(client->index));
++
++    /*
++     * The client cannot destroy its surfaces any more, so release its references here. The notifiers are gone, so
++     * a surface that this frees does not reach the table that is walked.
++     */
++    priv = AppleDRIClientPriv(client);
++    if (priv != NULL && priv->surfaces != NULL) {
++        x_hash_table *surfaces = priv->surfaces;
++
++        priv->surfaces = NULL;
++        x_hash_table_foreach(surfaces, release_client_surface, NULL);
++        x_hash_table_free(surfaces);
++    }
++}
++
+ void
+ AppleDRIExtensionInit(void)
+ {
+     ExtensionEntry* extEntry;
+ 
++    AppleDRIClientPrivReady = dixRegisterPrivateKey(&AppleDRIClientPrivKeyRec, PRIVATE_CLIENT,
++                                                    sizeof(AppleDRIClientRec));
++
++    /* dix frees the callback lists at each server reset. */
++    AddCallback(&ClientStateCallback, AppleDRIClientState, NULL);
++
+     if (DRIExtensionInit() &&
+         (extEntry = AddExtension(APPLEDRINAME,
+                                  AppleDRINumberEvents,
+diff --git a/hw/xquartz/xpr/dri.c b/hw/xquartz/xpr/dri.c
+index e5e7d607a..bdbf3add6 100644
+--- a/hw/xquartz/xpr/dri.c
++++ b/hw/xquartz/xpr/dri.c
+@@ -468,6 +468,9 @@ DRICreateSurface(ScreenPtr pScreen, Drawable id,
+     }
+ 
+     if (notify != NULL) {
++        /* A client that creates the surface again must not get each event twice. */
++        pDRIDrawablePriv->notifiers = x_hook_remove(pDRIDrawablePriv->notifiers,
++                                                    notify, notify_data);
+         pDRIDrawablePriv->notifiers = x_hook_add(pDRIDrawablePriv->notifiers,
+                                                  notify, notify_data);
+     }
+@@ -475,6 +478,64 @@ DRICreateSurface(ScreenPtr pScreen, Drawable id,
+     return TRUE;
+ }
+ 
++xp_surface_id
++DRIGetSurfaceID(DrawablePtr pDrawable)
++{
++    DRIDrawablePrivPtr pDRIDrawablePriv = NULL;
++
++    if (pDrawable->type == DRAWABLE_WINDOW)
++        pDRIDrawablePriv = DRI_DRAWABLE_PRIV_FROM_WINDOW((WindowPtr)pDrawable);
++    else if (pDrawable->type == DRAWABLE_PIXMAP)
++        pDRIDrawablePriv = DRI_DRAWABLE_PRIV_FROM_PIXMAP((PixmapPtr)pDrawable);
++
++    return pDRIDrawablePriv ? pDRIDrawablePriv->sid : 0;
++}
++
++typedef struct {
++    x_hook_function *notify;
++    void *notify_data;
++} DRINotifierMatch;
++
++static void
++DRIRemoveSurfaceNotifier(void *key, void *value, void *data)
++{
++    DRIDrawablePrivPtr pDRIDrawablePriv = value;
++    DRINotifierMatch *match = data;
++
++    pDRIDrawablePriv->notifiers = x_hook_remove(pDRIDrawablePriv->notifiers,
++                                                match->notify, match->notify_data);
++}
++
++void
++DRIRemoveSurfaceNotifiers(void (*notify)(void *arg, void *data), void *notify_data)
++{
++    DRINotifierMatch match = { notify, notify_data };
++
++    if (surface_hash != NULL)
++        x_hash_table_foreach(surface_hash, DRIRemoveSurfaceNotifier, &match);
++}
++
++/* Drop references that a client held on a surface. A surface that is already gone is ignored. */
++void
++DRIReleaseSurface(xp_surface_id id, unsigned int count)
++{
++    DRIDrawablePrivPtr pDRIDrawablePriv = NULL;
++
++    if (surface_hash != NULL)
++        pDRIDrawablePriv = x_hash_table_lookup(surface_hash, x_cvt_uint_to_vptr(id), NULL);
++
++    if (pDRIDrawablePriv == NULL)
++        return;
++
++    if (pDRIDrawablePriv->refCount > 0 && count < (unsigned int)pDRIDrawablePriv->refCount)
++        pDRIDrawablePriv->refCount -= count;
++    else
++        pDRIDrawablePriv->refCount = 0;
++
++    if (pDRIDrawablePriv->refCount <= 0)
++        FreeResourceByType(pDRIDrawablePriv->pDraw->id, DRIDrawablePrivResType, FALSE);
++}
++
+ Bool
+ DRIDestroySurface(ScreenPtr pScreen, Drawable id, DrawablePtr pDrawable,
+                   void (*notify)(void *, void *), void *notify_data)
+@@ -492,10 +553,7 @@ DRIDestroySurface(ScreenPtr pScreen, Drawable id, DrawablePtr pDrawable,
+     }
+ 
+     if (pDRIDrawablePriv != NULL) {
+-        /*
+-         * This doesn't seem to be used, because notify is NULL in all callers.
+-         */
+-
++        /* A caller passes its notifier when it releases its last reference. */
+         if (notify != NULL) {
+             pDRIDrawablePriv->notifiers = x_hook_remove(
+                 pDRIDrawablePriv->notifiers,
+diff --git a/hw/xquartz/xpr/dri.h b/hw/xquartz/xpr/dri.h
+index a4400a220..13c0a901c 100644
+--- a/hw/xquartz/xpr/dri.h
++++ b/hw/xquartz/xpr/dri.h
+@@ -95,6 +95,15 @@ DRIDestroySurface(ScreenPtr pScreen, Drawable id, DrawablePtr pDrawable,
+                   void (*notify)(void *arg,
+                                  void *data), void *notify_data);
+ 
++extern void
++DRIReleaseSurface(xp_surface_id id, unsigned int count);
++
++extern xp_surface_id
++DRIGetSurfaceID(DrawablePtr pDrawable);
++
++extern void
++DRIRemoveSurfaceNotifiers(void (*notify)(void *arg, void *data), void *notify_data);
++
+ extern Bool
+ DRIDrawablePrivDelete(void *pResource, XID id);
+ 
+diff --git a/hw/xquartz/xpr/xprEvent.c b/hw/xquartz/xpr/xprEvent.c
+index 020eb1a41..3f83640ee 100644
+--- a/hw/xquartz/xpr/xprEvent.c
++++ b/hw/xquartz/xpr/xprEvent.c
+@@ -57,6 +57,7 @@
+ #include "rootlessWindow.h"
+ #include "xprEvent.h"
+ #include "quartzAccessibility.h"
++#include "dri.h"
+ 
+ Bool
+ QuartzModeEventHandler(int screenNum, XQuartzEvent *e, DeviceIntPtr dev)
+@@ -78,6 +79,11 @@ QuartzModeEventHandler(int screenNum, XQuartzEvent *e, DeviceIntPtr dev)
+         QuartzAccessibilityPerformAction(e->data[0], e->data[1], (int32_t)e->data[2], (int32_t)e->data[3]);
+         return TRUE;
+ 
++    case kXquartzSurfaceNotify:
++        DEBUG_LOG("kXquartzSurfaceNotify\n");
++        DRISurfaceNotify(e->data[0], (int)e->data[1]);
++        return TRUE;
++
+     case kXquartzBringAllToFront:
+         DEBUG_LOG("kXquartzBringAllToFront\n");
+         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+diff --git a/hw/xquartz/xpr/xprScreen.c b/hw/xquartz/xpr/xprScreen.c
+index 6fa129750..e49fcc07e 100644
+--- a/hw/xquartz/xpr/xprScreen.c
++++ b/hw/xquartz/xpr/xprScreen.c
+@@ -37,6 +37,8 @@
+ #include "quartz.h"
+ #include "quartzRandR.h"
+ #include "xpr.h"
++#include <pthread.h>
++
+ #include "xprEvent.h"
+ #include "pseudoramiX.h"
+ #include "darwinEvents.h"
+@@ -62,6 +64,9 @@
+ // Name of GLX bundle for native OpenGL
+ static const char *xprOpenGLBundle = "glxCGL.bundle";
+ 
++/* The thread that runs the X server. DRI surface state is not thread safe, so only this thread changes it. */
++static pthread_t xprServerThread;
++
+ /*
+  * eventHandler
+  *  Callback handler for Xplugin events.
+@@ -113,7 +118,11 @@ eventHandler(unsigned int type, const void *arg,
+             else
+                 kind = AppleDRISurfaceNotifyChanged;
+ 
+-            DRISurfaceNotify(*(xp_surface_id *)arg, kind);
++            /* Xplugin can call this handler on its own thread, so hand the event to the server thread. */
++            if (pthread_equal(pthread_self(), xprServerThread))
++                DRISurfaceNotify(*(xp_surface_id *)arg, kind);
++            else
++                DarwinSendDDXEvent(kXquartzSurfaceNotify, 2, *(xp_surface_id *)arg, kind);
+         }
+         break;
+ 
+@@ -288,6 +297,8 @@ xprDisplayInit(void)
+         darwinScreensFound = 1;
+     }
+ 
++    xprServerThread = pthread_self();
++
+     if (xp_init(XP_BACKGROUND_EVENTS | XP_NO_DEFERRED_UPDATES) != Success)
+         FatalError("Could not initialize the Xplugin library.");
+ 
+-- 
+2.54.0 (Apple Git-156)
+
