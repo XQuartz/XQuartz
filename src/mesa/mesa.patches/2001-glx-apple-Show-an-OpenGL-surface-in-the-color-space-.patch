@@ -1,0 +1,59 @@
+From 05de9e349a0c87865e4b2007bf9227f133cfd6aa Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Fri, 11 Dec 2026 17:07:55 -0800
+Subject: [PATCH] glx/apple: Show an OpenGL surface in the color space of the
+ display
+
+SkyLight labels the layer of an OpenGL surface sRGB on macOS 26 and later, so the system converts the content to the
+display. X11 windows are not color managed, so the same values showed with different colors in a plain window.
+
+The client now labels the layer with the color space of the display when it sets the mask, so a GL window shows the
+same colors as a plain window.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/apple/apple_glx_surface_mask.m | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/src/glx/apple/apple_glx_surface_mask.m b/src/glx/apple/apple_glx_surface_mask.m
+index 5f92456d49b..b6b568f8fa8 100644
+--- a/src/glx/apple/apple_glx_surface_mask.m
++++ b/src/glx/apple/apple_glx_surface_mask.m
+@@ -193,6 +193,25 @@ - (CALayer *)layer;
+    return mask;
+ }
+ 
++/* SkyLight labels the surface layer sRGB, so the system converts the content to the display.  X11 windows are not color
++ * managed, so the same values would show with different colors in a plain window.  Label the layer with the color space
++ * of the display, so that the system shows the values unchanged.
++ */
++static void
++set_layer_colorspace(CALayer *layer)
++{
++   CGColorSpaceRef colorspace;
++
++   if (![layer isKindOfClass:[CAMetalLayer class]])
++      return;
++
++   colorspace = CGDisplayCopyColorSpace(CGMainDisplayID());
++   if (colorspace != NULL) {
++      ((CAMetalLayer *) layer).colorspace = colorspace;
++      CGColorSpaceRelease(colorspace);
++   }
++}
++
+ /* Set the mask of the tracked layer from the last region, unless the layer already has it.  The mask uses the size
+  * from the server, because layer.bounds can lag after a resize.  The thread can have no run loop, so flush the
+  * transaction.
+@@ -237,6 +256,7 @@ - (CALayer *)layer;
+          [CATransaction begin];
+          [CATransaction setDisableActions:YES];
+          layer.mask = make_mask(&r);
++         set_layer_colorspace(layer);
+          [CATransaction commit];
+          [CATransaction flush];
+       }
+-- 
+2.54.0 (Apple Git-156)
+
