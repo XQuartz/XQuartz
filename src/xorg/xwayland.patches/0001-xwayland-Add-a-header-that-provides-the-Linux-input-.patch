@@ -1,0 +1,101 @@
+From 033fa7ab8e72eb901b0a2b7f60f676799105a81f Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Fri, 11 Dec 2026 16:35:21 -0800
+Subject: [PATCH 1/2] xwayland: Add a header that provides the Linux input
+ event codes
+
+Wayland sends Linux input event codes on every platform, but linux/input.h exists only on Linux. The new
+xwayland-linux-input-event-codes.h includes the system header on Linux and defines the eight codes that Xwayland uses
+elsewhere, so xwayland-input.c builds on macOS and keeps its symbolic names.
+
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ hw/xwayland/meson.build                       |  1 +
+ hw/xwayland/xwayland-input.c                  |  2 +-
+ .../xwayland-linux-input-event-codes.h        | 49 +++++++++++++++++++
+ 3 files changed, 51 insertions(+), 1 deletion(-)
+ create mode 100644 hw/xwayland/xwayland-linux-input-event-codes.h
+
+diff --git a/hw/xwayland/meson.build b/hw/xwayland/meson.build
+index 2251c80d5..f5f2f25d9 100644
+--- a/hw/xwayland/meson.build
++++ b/hw/xwayland/meson.build
+@@ -2,6 +2,7 @@ srcs = [
+     'xwayland.c',
+     'xwayland-input.c',
+     'xwayland-input.h',
++    'xwayland-linux-input-event-codes.h',
+     'xwayland-selection.c',
+     'xwayland-selection.h',
+     'xwayland-cursor.c',
+diff --git a/hw/xwayland/xwayland-input.c b/hw/xwayland/xwayland-input.c
+index 9a91ce795..36709cff3 100644
+--- a/hw/xwayland/xwayland-input.c
++++ b/hw/xwayland/xwayland-input.c
+@@ -27,7 +27,7 @@
+ #include <math.h>
+ #include <xwayland-config.h>
+ 
+-#include <linux/input.h>
++#include "xwayland-linux-input-event-codes.h"
+ #include <sys/mman.h>
+ 
+ #include <inputstr.h>
+diff --git a/hw/xwayland/xwayland-linux-input-event-codes.h b/hw/xwayland/xwayland-linux-input-event-codes.h
+new file mode 100644
+index 000000000..009b32242
+--- /dev/null
++++ b/hw/xwayland/xwayland-linux-input-event-codes.h
+@@ -0,0 +1,49 @@
++/*
++ * Linux input event codes used by the Xwayland input handlers.
++ *
++ * Wayland sends these codes on every platform. Use the system definitions on Linux and
++ * fall back to the stable kernel ABI values elsewhere.
++ */
++
++#ifndef XWAYLAND_LINUX_INPUT_EVENT_CODES_H
++#define XWAYLAND_LINUX_INPUT_EVENT_CODES_H
++
++#include <xwayland-config.h>
++
++#if defined(__linux__)
++#include <linux/input.h>
++#endif
++
++#ifndef BTN_LEFT
++#define BTN_LEFT        0x110
++#endif
++
++#ifndef BTN_RIGHT
++#define BTN_RIGHT       0x111
++#endif
++
++#ifndef BTN_MIDDLE
++#define BTN_MIDDLE      0x112
++#endif
++
++#ifndef BTN_SIDE
++#define BTN_SIDE        0x113
++#endif
++
++#ifndef KEY_LEFTCTRL
++#define KEY_LEFTCTRL    29
++#endif
++
++#ifndef KEY_LEFTSHIFT
++#define KEY_LEFTSHIFT   42
++#endif
++
++#ifndef KEY_RIGHTSHIFT
++#define KEY_RIGHTSHIFT  54
++#endif
++
++#ifndef KEY_RIGHTCTRL
++#define KEY_RIGHTCTRL   97
++#endif
++
++#endif /* XWAYLAND_LINUX_INPUT_EVENT_CODES_H */
+-- 
+2.54.0 (Apple Git-156)
+

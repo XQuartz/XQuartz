@@ -1,0 +1,53 @@
+From c48564b1d5a6bbe77f5d784470670e383923b043 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Sun, 6 Dec 2026 22:20:49 -0800
+Subject: [PATCH 2/2] meson: Allow Xwayland to build on Darwin
+
+The build excluded Darwin from Xwayland. Without the hard dependencies on libdrm and linux/input.h, Xwayland can now
+build on macOS, with libxshmfence installed, and run rootless against a Wayland compositor there.
+
+Remove Darwin from the exclusion. On Darwin, glamor=auto resolves to no glamor.
+
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ meson.build | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 39998a6f4..80b5446c1 100644
+--- a/meson.build
++++ b/meson.build
+@@ -181,6 +181,8 @@ else
+ endif
+ 
+ glamor_option = get_option('glamor')
++# glamor needs GBM and libdrm, which macOS does not provide.
++glamor_auto_supported = host_machine.system() != 'darwin'
+ 
+ hal_option = get_option('hal')
+ if host_machine.system() in ['windows', 'darwin', 'cygwin']
+@@ -217,10 +219,10 @@ xorgsdkdir = get_option('prefix') / get_option('includedir') / 'xorg'
+ libxcvt_dep = dependency('libxcvt', fallback: ['libxcvt', 'libxcvt_dep'], required: build_xorg)
+ 
+ build_xwayland = false
+-if (host_machine.system() not in ['darwin', 'windows'] and
++if (host_machine.system() != 'windows' and
+     get_option('xwayland') != 'false')
+     xwayland_required = get_option('xwayland') == 'true'
+-    build_glamor = glamor_option in ['true', 'auto']
++    build_glamor = glamor_option == 'true' or (glamor_option == 'auto' and glamor_auto_supported)
+ 
+     xwayland_path = get_option('xwayland-path')
+     if (xwayland_path == '')
+@@ -369,7 +371,7 @@ endif
+ module_dir = get_option('libdir') / get_option('module_dir')
+ 
+ if glamor_option == 'auto'
+-    build_glamor = build_xorg or build_xwayland
++    build_glamor = (build_xorg or build_xwayland) and glamor_auto_supported
+ else
+     build_glamor = glamor_option == 'true'
+ endif
+-- 
+2.54.0 (Apple Git-156)
+
