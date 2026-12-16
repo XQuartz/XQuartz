@@ -1,0 +1,131 @@
+From 9f469edb8070431389186e5604a32de27f3916e3 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Tue, 15 Dec 2026 16:06:09 -0800
+Subject: [PATCH 5003/5009] glx: Switch indirect contexts with a single
+ MakeCurrent request
+
+Since cf9debb6397a, switching indirect contexts sent separate unbind and
+bind requests instead of passing the old context's tag in a single
+MakeCurrent request.
+
+Implement indirect_rebind_context() to restore the single-request switch
+on the same display. On failure, both client-side context tags are
+cleared (leaving any server-side binding state as before cf9debb6397a).
+
+Fixes: cf9debb6397a ("glx: Clean up some funny business from context bind/unbind")
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/indirect_glx.c | 75 ++++++++++++++++++++++++++++++------------
+ 1 file changed, 54 insertions(+), 21 deletions(-)
+
+diff --git a/src/glx/indirect_glx.c b/src/glx/indirect_glx.c
+index 5cbd7d611b2..81aac552ae3 100644
+--- a/src/glx/indirect_glx.c
++++ b/src/glx/indirect_glx.c
+@@ -121,6 +121,30 @@ SendMakeCurrentRequest(Display * dpy, GLXContextID gc_id,
+    return ret;
+ }
+ 
++static void
++indirect_finish_bind(struct glx_context *gc)
++{
++   if (!IndirectAPI)
++      IndirectAPI = __glXNewIndirectAPI();
++   _mesa_glapi_set_dispatch(IndirectAPI);
++
++   /* The indirect vertex array state must be initialised after we
++    * have setup the context, as it needs to query server attributes.
++    *
++    * At the point this is called gc->currentDpy is not initialized
++    * nor is the thread's current context actually set. Hence the
++    * cleverness before the GetString calls.
++    */
++   __GLXattribute *state = gc->client_state_private;
++   if (state && state->array_state == NULL) {
++      gc->currentDpy = gc->psc->dpy;
++      __glXSetCurrentContext(gc);
++      __indirect_glGetString(GL_EXTENSIONS);
++      __indirect_glGetString(GL_VERSION);
++      __glXInitVertexArrayState(gc);
++   }
++}
++
+ static int
+ indirect_bind_context(struct glx_context *gc,
+             GLXDrawable draw, GLXDrawable read)
+@@ -132,27 +156,8 @@ indirect_bind_context(struct glx_context *gc,
+    sent = SendMakeCurrentRequest(dpy, gc->xid, 0, draw, read, &tag);
+    gc->currentContextTag = sent ? tag : 0;
+ 
+-   if (sent) {
+-      if (!IndirectAPI)
+-         IndirectAPI = __glXNewIndirectAPI();
+-      _mesa_glapi_set_dispatch(IndirectAPI);
+-
+-      /* The indirect vertex array state must to be initialised after we
+-       * have setup the context, as it needs to query server attributes.
+-       *
+-       * At the point this is called gc->currentDpy is not initialized
+-       * nor is the thread's current context actually set. Hence the
+-       * cleverness before the GetString calls.
+-       */
+-      __GLXattribute *state = gc->client_state_private;
+-      if (state && state->array_state == NULL) {
+-         gc->currentDpy = gc->psc->dpy;
+-         __glXSetCurrentContext(gc);
+-         __indirect_glGetString(GL_EXTENSIONS);
+-         __indirect_glGetString(GL_VERSION);
+-         __glXInitVertexArrayState(gc);
+-      }
+-   }
++   if (sent)
++      indirect_finish_bind(gc);
+ 
+    return !sent;
+ }
+@@ -166,6 +171,33 @@ indirect_unbind_context(struct glx_context *gc)
+    gc->currentContextTag = 0;
+ }
+ 
++static int
++indirect_rebind_context(struct glx_context *gc, struct glx_context *old,
++                        GLXDrawable draw, GLXDrawable read)
++{
++   Display *dpy = gc->psc->dpy;
++   GLXContextTag tag = 0;
++   Bool sent;
++
++   /* Flush the old context's buffered commands while its tag is still valid. */
++   __glXFlushRenderBuffer(old, old->pc);
++
++   sent = SendMakeCurrentRequest(dpy, gc->xid, old->currentContextTag, draw, read, &tag);
++
++   /* The server invalidates the old tag on release. Clear old before writing
++    * gc since old and gc may alias; on failure, clear both.
++    */
++   old->currentContextTag = 0;
++   gc->currentContextTag = sent ? tag : 0;
++
++   if (!sent)
++      return !Success;
++
++   indirect_finish_bind(gc);
++
++   return Success;
++}
++
+ static void
+ indirect_wait_gl(struct glx_context *gc)
+ {
+@@ -207,6 +239,7 @@ static const struct glx_context_vtable indirect_context_vtable = {
+    .destroy             = indirect_destroy_context,
+    .bind                = indirect_bind_context,
+    .unbind              = indirect_unbind_context,
++   .rebind              = indirect_rebind_context,
+    .wait_gl             = indirect_wait_gl,
+    .wait_x              = indirect_wait_x,
+    .copy_context        = __glXCopyContext,
+-- 
+2.54.0 (Apple Git-156)
+
