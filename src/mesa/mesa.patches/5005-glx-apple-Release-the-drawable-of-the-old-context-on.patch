@@ -1,0 +1,58 @@
+From e982c9f5dcd2c94024084a770e2f666f36a5cc27 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Tue, 15 Dec 2026 22:09:17 -0800
+Subject: [PATCH 5005/5009] glx/apple: Release the drawable of the old context
+ on a switch
+
+A switch to another context now releases the drawable of the old
+context in apple_glx_make_current_context(), before the new context
+binds its own. The old context keeps no reference to a window that it no
+longer draws to, and it clears its is_current state before the GLUT fast
+path can return.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/apple/apple_glx_context.c | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/src/glx/apple/apple_glx_context.c b/src/glx/apple/apple_glx_context.c
+index 1508a596afb..c11d80a9510 100644
+--- a/src/glx/apple/apple_glx_context.c
++++ b/src/glx/apple/apple_glx_context.c
+@@ -327,6 +327,21 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+                         (void *) (ac ? ac->context_obj : NULL));
+ #endif
+ 
++   /* Switching to another context: unbind the old context's drawable before
++    * binding the new one. A release (ac == NULL) is handled below.
++    */
++   if (oldac && ac && oldac != ac) {
++      oldac->is_current = false;
++
++      if (oldac->drawable) {
++         oldac->drawable->destroy(oldac->drawable);
++         oldac->drawable = NULL;
++      }
++
++      /* Invalidate this to prevent surface recreation. */
++      oldac->last_surface_window = None;
++   }
++
+    /* This a common path for GLUT and other apps, so special case it. */
+    if (ac && ac->drawable && ac->drawable->drawable == drawable) {
+       same_drawable = true;
+@@ -335,10 +350,6 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+          return false;
+    }
+ 
+-   /* Reset the is_current state of the old context, if non-NULL. */
+-   if (oldac && (ac != oldac))
+-      oldac->is_current = false;
+-
+    if (NULL == ac) {
+       /*Clear the current context for this thread. */
+       apple_cgl.set_current_context(NULL);
+-- 
+2.54.0 (Apple Git-156)
+

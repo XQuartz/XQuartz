@@ -1,0 +1,47 @@
+From 8096c8024b449082259ca28f25d21a20be6bc07c Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Tue, 15 Dec 2026 22:25:33 -0800
+Subject: [PATCH 5001/5009] glx: Do not use the MakeCurrent reply tag after a
+ failed request
+
+Only write *out_tag in SendMakeCurrentRequest() when _XReply() succeeds;
+a failed request leaves reply uninitialized. Clear currentContextTag in
+indirect_bind_context() when the bind fails.
+
+Fixes: 68412d500658 ("glx: Hide xGLXMakeCurrentReply inside SendMakeCurrentRequest")
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/indirect_glx.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/glx/indirect_glx.c b/src/glx/indirect_glx.c
+index d5d79e47d7f..5cbd7d611b2 100644
+--- a/src/glx/indirect_glx.c
++++ b/src/glx/indirect_glx.c
+@@ -112,7 +112,7 @@ SendMakeCurrentRequest(Display * dpy, GLXContextID gc_id,
+ 
+    ret = _XReply(dpy, (xReply *) &reply, 0, False);
+ 
+-   if (out_tag)
++   if (ret && out_tag)
+       *out_tag = reply.contextTag;
+ 
+    UnlockDisplay(dpy);
+@@ -126,10 +126,11 @@ indirect_bind_context(struct glx_context *gc,
+             GLXDrawable draw, GLXDrawable read)
+ {
+    Display *dpy = gc->psc->dpy;
++   GLXContextTag tag = 0;
+    Bool sent;
+ 
+-   sent = SendMakeCurrentRequest(dpy, gc->xid, 0, draw, read,
+-             &gc->currentContextTag);
++   sent = SendMakeCurrentRequest(dpy, gc->xid, 0, draw, read, &tag);
++   gc->currentContextTag = sent ? tag : 0;
+ 
+    if (sent) {
+       if (!IndirectAPI)
+-- 
+2.54.0 (Apple Git-156)
+

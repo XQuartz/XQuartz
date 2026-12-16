@@ -1,0 +1,110 @@
+From a4db6eedf773f6a343cc43e08bcda116160924f6 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Tue, 15 Dec 2026 16:05:31 -0800
+Subject: [PATCH 5002/5009] glx: Add optional rebind callback for same-backend
+ context switches
+
+Since cf9debb6397a, MakeContextCurrent() always unbinds the old context
+before binding the new one. Because unbind() does not see the incoming
+context, backends cannot tell a context release apart from a switch, and
+the indirect backend must send two MakeCurrent requests per switch.
+
+Add an optional rebind() callback to struct glx_context_vtable to switch
+between two contexts of the same backend and display in one call. When
+rebind() is set, unbind() runs only when releasing to NULL or switching
+backends. On failure, no context remains current, matching bind().
+
+Fixes: cf9debb6397a ("glx: Clean up some funny business from context bind/unbind")
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/glxclient.h  |  6 ++++++
+ src/glx/glxcurrent.c | 48 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 54 insertions(+)
+
+diff --git a/src/glx/glxclient.h b/src/glx/glxclient.h
+index 5f2971dff92..423033ec9e5 100644
+--- a/src/glx/glxclient.h
++++ b/src/glx/glxclient.h
+@@ -234,6 +234,12 @@ struct glx_context_vtable {
+    void (*destroy)(struct glx_context *ctx);
+    int (*bind)(struct glx_context *context, GLXDrawable draw, GLXDrawable read);
+    void (*unbind)(struct glx_context *context);
++   /* Optional. Switch directly from old to context (same vtable and display;
++    * old may equal context) while holding the GLX lock. On failure, unbind()
++    * is not called and neither context may remain current. When set, unbind()
++    * runs only when releasing to NULL or switching backends.
++    */
++   int (*rebind)(struct glx_context *context, struct glx_context *old, GLXDrawable draw, GLXDrawable read);
+    void (*wait_gl)(struct glx_context *ctx);
+    void (*wait_x)(struct glx_context *ctx);
+    void (*copy_context)(Display *dpy,
+diff --git a/src/glx/glxcurrent.c b/src/glx/glxcurrent.c
+index 91c5664c324..5777a5a641f 100644
+--- a/src/glx/glxcurrent.c
++++ b/src/glx/glxcurrent.c
+@@ -97,6 +97,39 @@ glXGetCurrentDrawable(void)
+    return gc->currentDrawable;
+ }
+ 
++/**
++ * Switch from oldGC to gc in a single backend call.
++ *
++ * oldGC remains current during rebind() so the backend can flush it.
++ */
++static Bool
++RebindContext(Display * dpy, GLXDrawable draw, GLXDrawable read,
++              struct glx_context *gc, struct glx_context *oldGC)
++{
++   Bool ret = True;
++
++   if (gc->vtable->rebind(gc, oldGC, draw, read) != Success)
++      ret = False;
++
++   oldGC->currentDpy = NULL;
++
++   if (oldGC->xid == None) {
++      /* Free a previously destroyed context once it is no longer current. */
++      oldGC->vtable->destroy(oldGC);
++   }
++
++   if (ret) {
++      gc->currentDpy = dpy;
++      gc->currentDrawable = draw;
++      gc->currentReadable = read;
++      __glXSetCurrentContext(gc);
++   } else {
++      __glXSetCurrentContextNull();
++   }
++
++   return ret;
++}
++
+ /**
+  * Make a particular context current.
+  *
+@@ -131,6 +164,21 @@ MakeContextCurrent(Display * dpy, GLXDrawable draw,
+ 
+    __glXLock();
+ 
++   /* If gc is current to another thread, fall through to unbind oldGC and
++    * generate BadAccess.
++    */
++   if (gc != NULL && oldGC != &dummyContext && gc->vtable == oldGC->vtable && gc->vtable->rebind &&
++       gc->psc->dpy == oldGC->psc->dpy && (gc == oldGC || gc->currentDpy == NULL)) {
++      ret = RebindContext(dpy, draw, read, gc, oldGC);
++
++      __glXUnlock();
++
++      if (!ret)
++         __glXSendError(dpy, GLXBadContext, None, opcode, False);
++
++      return ret;
++   }
++
+    if (oldGC != &dummyContext) {
+       oldGC->vtable->unbind(oldGC);
+       oldGC->currentDpy = NULL;
+-- 
+2.54.0 (Apple Git-156)
+

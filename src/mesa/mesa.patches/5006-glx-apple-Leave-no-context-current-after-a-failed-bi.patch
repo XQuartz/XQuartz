@@ -1,0 +1,91 @@
+From e7db581ba7ab521d78ce54a6ed43fc02d439eaa9 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Tue, 15 Dec 2026 22:09:18 -0800
+Subject: [PATCH 5006/5009] glx/apple: Leave no context current after a failed
+ bind
+
+A failed bind has no unbind that follows it, so the bind clears the
+current CGL context itself. After a failed switch to another context,
+the old context is not left current while GLX has no current context.
+A failed recreate of a surface in apple_glx_context_update() passes
+oldac == ac and keeps the context current.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/apple/apple_glx_context.c | 29 +++++++++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/src/glx/apple/apple_glx_context.c b/src/glx/apple/apple_glx_context.c
+index c11d80a9510..7287083433c 100644
+--- a/src/glx/apple/apple_glx_context.c
++++ b/src/glx/apple/apple_glx_context.c
+@@ -233,6 +233,20 @@ apple_glx_create_context(void **ptr, Display * dpy, int screen,
+    return false;
+ }
+ 
++/*
++ * Leave no context current after a failed bind, since no subsequent unbind
++ * will run.  When apple_glx_context_update() fails to recreate a surface, it
++ * passes oldac == ac and expects the context to remain current.
++ */
++static void
++context_drop_failed_bind(struct apple_glx_context *ac, struct apple_glx_context *oldac)
++{
++   if (oldac != ac) {
++      apple_cgl.set_current_context(NULL);
++      ac->is_current = false;
++   }
++}
++
+ void
+ apple_glx_destroy_context(void **ptr, Display * dpy)
+ {
+@@ -391,6 +405,11 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+       if (error) {
+          apple_glx_log_error("%s: drawable is None, error is: %d",
+                               __func__, error);
++
++         if (oldac != ac) {
++            apple_cgl.set_current_context(NULL);
++            ac->is_current = false;
++         }
+       } else {
+          apple_glx_log_debug("%s: drawable is None", __func__);
+       }
+@@ -418,8 +437,10 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+    }
+ 
+    if (NULL == newagd) {
+-      if (apple_glx_surface_create(dpy, ac->screen, drawable, &newagd))
++      if (apple_glx_surface_create(dpy, ac->screen, drawable, &newagd)) {
++         context_drop_failed_bind(ac, oldac);
+          return true;
++      }
+ 
+       /* The drawable is referenced once by apple_glx_surface_create. */
+ 
+@@ -474,6 +495,8 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+    if (kCGLNoError != cglerr) {
+       fprintf(stderr, "set current error: %s\n",
+               apple_cgl.error_string(cglerr));
++
++      context_drop_failed_bind(ac, oldac);
+       return true;
+    }
+ 
+@@ -492,8 +515,10 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+    case APPLE_GLX_DRAWABLE_SURFACE:
+    case APPLE_GLX_DRAWABLE_PIXMAP:
+       if (ac->drawable->callbacks.make_current) {
+-         if (ac->drawable->callbacks.make_current(ac, ac->drawable))
++         if (ac->drawable->callbacks.make_current(ac, ac->drawable)) {
++            context_drop_failed_bind(ac, oldac);
+             return true;
++         }
+       }
+       break;
+ 
+-- 
+2.54.0 (Apple Git-156)
+

@@ -1,0 +1,66 @@
+From 492feb45477d79b49a4a913c47dfe666698abcb7 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Tue, 15 Dec 2026 22:09:14 -0800
+Subject: [PATCH 5004/5009] glx/apple: Implement rebind for same-backend
+ context switches
+
+Implement applegl_rebind_context() to pass the old context directly to
+apple_glx_make_current_context() in one step, matching the behavior
+before cf9debb6397a. applegl_unbind_context() now runs only on an actual
+context release or cross-backend switch.
+
+Fixes: cf9debb6397a ("glx: Clean up some funny business from context bind/unbind")
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/applegl_glx.c | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/src/glx/applegl_glx.c b/src/glx/applegl_glx.c
+index 774f6b7138a..8112825a388 100644
+--- a/src/glx/applegl_glx.c
++++ b/src/glx/applegl_glx.c
+@@ -93,6 +93,32 @@ applegl_unbind_context(struct glx_context *gc)
+    }
+ }
+ 
++static int
++applegl_rebind_context(struct glx_context *gc, struct glx_context *old,
++                       GLXDrawable draw, GLXDrawable read)
++{
++   Display *dpy = gc->psc->dpy;
++
++   /* Only pass oldptr when switching contexts; when old == gc we are only
++    * rebinding the same context to a new drawable.
++    */
++   bool error = apple_glx_make_current_context(
++       dpy,
++       (old != gc) ? old->driContext : NULL,
++       gc->driContext, draw);
++
++   if (error) {
++      apple_glx_log_error("%s: apple_glx_make_current_context failed", __func__);
++      return !Success;
++   }
++
++   apple_glx_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
++
++   apple_mesa_glapi_set_dispatch();
++
++   return Success;
++}
++
+ static void
+ applegl_wait_gl(struct glx_context *gc)
+ {
+@@ -136,6 +162,7 @@ static const struct glx_context_vtable applegl_context_vtable = {
+    .destroy             = applegl_destroy_context,
+    .bind                = applegl_bind_context,
+    .unbind              = applegl_unbind_context,
++   .rebind              = applegl_rebind_context,
+    .wait_gl             = applegl_wait_gl,
+    .wait_x              = applegl_wait_x,
+    .copy_context        = applegl_copy_context,
+-- 
+2.54.0 (Apple Git-156)
+
