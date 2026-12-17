@@ -1,8 +1,7 @@
-From 492feb45477d79b49a4a913c47dfe666698abcb7 Mon Sep 17 00:00:00 2001
+From e764a04986ab16babd92728bd2a4b341678dfd87 Mon Sep 17 00:00:00 2001
 From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
 Date: Tue, 15 Dec 2026 22:09:14 -0800
-Subject: [PATCH 5004/5009] glx/apple: Implement rebind for same-backend
- context switches
+Subject: [PATCH] glx/apple: Implement rebind for same-backend context switches
 
 Implement applegl_rebind_context() to pass the old context directly to
 apple_glx_make_current_context() in one step, matching the behavior
@@ -61,6 +60,3 @@ index 774f6b7138a..8112825a388 100644
     .wait_gl             = applegl_wait_gl,
     .wait_x              = applegl_wait_x,
     .copy_context        = applegl_copy_context,
--- 
-2.54.0 (Apple Git-156)
-

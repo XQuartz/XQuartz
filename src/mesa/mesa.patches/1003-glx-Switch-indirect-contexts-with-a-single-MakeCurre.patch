@@ -1,8 +1,8 @@
-From 9f469edb8070431389186e5604a32de27f3916e3 Mon Sep 17 00:00:00 2001
+From ffd19e0b844f432b177d1a1ab14fa95d8c8623dc Mon Sep 17 00:00:00 2001
 From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
 Date: Tue, 15 Dec 2026 16:06:09 -0800
-Subject: [PATCH 5003/5009] glx: Switch indirect contexts with a single
- MakeCurrent request
+Subject: [PATCH] glx: Switch indirect contexts with a single MakeCurrent
+ request
 
 Since cf9debb6397a, switching indirect contexts sent separate unbind and
 bind requests instead of passing the old context's tag in a single
@@ -126,6 +126,3 @@ index 5cbd7d611b2..81aac552ae3 100644
     .wait_gl             = indirect_wait_gl,
     .wait_x              = indirect_wait_x,
     .copy_context        = __glXCopyContext,
--- 
-2.54.0 (Apple Git-156)
-

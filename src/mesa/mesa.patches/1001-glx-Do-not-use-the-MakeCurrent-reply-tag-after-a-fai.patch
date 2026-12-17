@@ -1,8 +1,8 @@
-From 8096c8024b449082259ca28f25d21a20be6bc07c Mon Sep 17 00:00:00 2001
+From 096f3c468a657cc30e29018863fc231433315a64 Mon Sep 17 00:00:00 2001
 From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
 Date: Tue, 15 Dec 2026 22:25:33 -0800
-Subject: [PATCH 5001/5009] glx: Do not use the MakeCurrent reply tag after a
- failed request
+Subject: [PATCH] glx: Do not use the MakeCurrent reply tag after a failed
+ request
 
 Only write *out_tag in SendMakeCurrentRequest() when _XReply() succeeds;
 a failed request leaves reply uninitialized. Clear currentContextTag in
@@ -42,6 +42,3 @@ index d5d79e47d7f..5cbd7d611b2 100644
  
     if (sent) {
        if (!IndirectAPI)
--- 
-2.54.0 (Apple Git-156)
-
