@@ -1368,6 +1368,7 @@ do_autotools_build src/xorg/font/winitzki-cyrillic LIB
 do_autotools_build src/xorg/font/xfree86-type1 LIB
 
 do_meson_build src/wayland EXEC
+do_meson_build src/wayland-protocols EXEC
 
 # The Vulkan loader that zink dlopen()s at runtime, installed in ${PREFIX}/lib.  Vulkan ICD manifests go in
 # ${PREFIX}/share/vulkan/icd.d.  Everything is signed with the same identity as the rest of ${PREFIX}, since the
@@ -1399,7 +1400,6 @@ do_meson_build src/cairo LIB
 
 do_meson_build src/xkeyboard-config LIB
 
-do_meson_build src/wayland-protocols EXEC
 do_meson_build src/xorg/xwayland EXEC
 
 do_meson_build src/xorg/xserver EXEC

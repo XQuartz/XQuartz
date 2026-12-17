@@ -1,0 +1,224 @@
+From 9eb98d10b96d8480a026f4b3113ebf124bad8fff Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Fri, 25 Dec 2026 00:08:06 -0800
+Subject: [PATCH] glx/drisw: Mark SHM segments for deletion after XShmAttach
+
+On systems where alloc_shm() defers IPC_RMID because the OS refuses to
+attach a marked segment, a client that crashes or exits without
+destroying its GL context or drawable leaks its active SysV SHM
+segments.
+
+Mark each segment with IPC_RMID in the GLX loader as soon as
+XShmAttach() completes (or fails), so the kernel frees the segment once
+the X server and client detach. To avoid detaching and re-attaching a
+marked segment on buffer or non-SHM image switches, cache up to four
+XShm attachments per drisw_drawable with LRU eviction and flush pending
+XShmDetach requests on drawable destruction.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/gallium/winsys/sw/dri/dri_sw_winsys.c |  2 +-
+ src/glx/drisw_glx.c                       | 97 ++++++++++++++++++++---
+ src/glx/drisw_priv.h                      | 12 +++
+ 3 files changed, 100 insertions(+), 11 deletions(-)
+
+diff --git a/src/gallium/winsys/sw/dri/dri_sw_winsys.c b/src/gallium/winsys/sw/dri/dri_sw_winsys.c
+index 4f904ad9642..0705adccefa 100644
+--- a/src/gallium/winsys/sw/dri/dri_sw_winsys.c
++++ b/src/gallium/winsys/sw/dri/dri_sw_winsys.c
+@@ -151,7 +151,7 @@ alloc_shm(struct dri_sw_displaytarget *dri_sw_dt, unsigned size)
+    }
+ 
+    /* Mark the segment immediately when the OS allows later attaches.
+-    * Otherwise dri_sw_displaytarget_destroy() marks it.
++    * Otherwise the loader or dri_sw_displaytarget_destroy() marks it.
+     */
+    if (shm_attach_marked_ok)
+       shmctl(dri_sw_dt->shmid, IPC_RMID, NULL);
+diff --git a/src/glx/drisw_glx.c b/src/glx/drisw_glx.c
+index 6d6a02838ad..6ab41303b0e 100644
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -40,6 +40,10 @@
+ #include "dri3_priv.h"
+ #endif
+ #include <X11/extensions/shmproto.h>
++#ifdef HAVE_SYS_SHM_H
++#include <sys/ipc.h>
++#include <sys/shm.h>
++#endif
+ #include <assert.h>
+ #include <vulkan/vulkan_core.h>
+ #include <vulkan/vulkan_xcb.h>
+@@ -71,18 +75,70 @@ handle_xerror(Display *dpy, XErrorEvent *event)
+    return 0;
+ }
+ 
++/* Mark the segment for deletion once the X server has attached it (or
++ * failed to), so the kernel frees it if this client terminates.
++ */
++static void
++mark_shm_removed(int shmid)
++{
++#ifdef HAVE_SYS_SHM_H
++   shmctl(shmid, IPC_RMID, NULL);
++#else
++   (void) shmid;
++#endif
++}
++
++static void
++detach_shm(Display *dpy, struct drisw_shm_attachment *att)
++{
++   XShmSegmentInfo info = { .shmseg = att->shmseg };
++
++   XShmDetach(dpy, &info);
++   att->shmseg = 0;
++}
++
++/* Return a free slot, or evict the least recently used attachment. */
++static struct drisw_shm_attachment *
++claim_shm_slot(struct drisw_drawable *pdp, Display *dpy)
++{
++   struct drisw_shm_attachment *oldest = &pdp->shm[0];
++
++   for (unsigned i = 0; i < DRISW_MAX_SHM_ATTACHMENTS; i++) {
++      struct drisw_shm_attachment *att = &pdp->shm[i];
++
++      if (!att->shmseg)
++         return att;
++      if (att->last_use < oldest->last_use)
++         oldest = att;
++   }
++   detach_shm(dpy, oldest);
++   return oldest;
++}
++
+ static Bool
+ XCreateDrawable(struct drisw_drawable * pdp, int shmid, Display * dpy)
+ {
+    if (pdp->ximage) {
+       XDestroyImage(pdp->ximage);
+       pdp->ximage = NULL;
+-      if ((pdp->shminfo.shmid > 0) && (shmid != pdp->shminfo.shmid))
+-         XShmDetach(dpy, &pdp->shminfo);
+    }
++   pdp->shminfo.shmseg = 0;
++
++   if (shmid >= 0 && xshm_error)
++      mark_shm_removed(shmid);
+ 
+    if (!xshm_error && shmid >= 0) {
++      struct drisw_shm_attachment *att = NULL;
++
++      for (unsigned i = 0; i < DRISW_MAX_SHM_ATTACHMENTS; i++) {
++         if (pdp->shm[i].shmseg && pdp->shm[i].shmid == shmid) {
++            att = &pdp->shm[i];
++            break;
++         }
++      }
++
+       pdp->shminfo.shmid = shmid;
++      pdp->shminfo.shmseg = att ? att->shmseg : 0;
+       pdp->ximage = XShmCreateImage(dpy,
+                                     NULL,
+                                     pdp->xDepth,
+@@ -90,29 +146,43 @@ XCreateDrawable(struct drisw_drawable * pdp, int shmid, Display * dpy)
+                                     NULL,                 /* data */
+                                     &pdp->shminfo,        /* shminfo */
+                                     0, 0);                /* width, height */
+-      if (pdp->ximage != NULL) {
++      if (pdp->ximage != NULL && att == NULL) {
+          int (*old_handler)(Display *, XErrorEvent *);
++         Status attached;
+ 
+-         /* dispatch pending errors */
++         att = claim_shm_slot(pdp, dpy);
++
++         /* dispatch pending errors and complete any detach from above */
+          XSync(dpy, False);
+ 
+          old_handler = XSetErrorHandler(handle_xerror);
+          /* This may trigger the X protocol error we're ready to catch: */
+-         XShmAttach(dpy, &pdp->shminfo);
++         attached = XShmAttach(dpy, &pdp->shminfo);
+          XSync(dpy, False);
++         (void) XSetErrorHandler(old_handler);
+ 
+-         if (xshm_error) {
+-         /* we are on a remote display, this error is normal, don't print it */
++         if (!attached || xshm_error || !pdp->shminfo.shmseg) {
++            /* We are on a remote display; this error is normal, so don't
++             * print it.
++             */
+             XDestroyImage(pdp->ximage);
+             pdp->ximage = NULL;
++            pdp->shminfo.shmseg = 0;
++            att = NULL;
++         } else {
++            att->shmid = shmid;
++            att->shmseg = pdp->shminfo.shmseg;
+          }
+ 
+-         (void) XSetErrorHandler(old_handler);
++         mark_shm_removed(shmid);
+       }
++      if (pdp->ximage && att)
++         att->last_use = ++pdp->shm_clock;
+    }
+ 
+    if (pdp->ximage == NULL) {
+       pdp->shminfo.shmid = -1;
++      pdp->shminfo.shmseg = 0;
+       pdp->ximage = XCreateImage(dpy,
+                                  NULL,
+                                  pdp->xDepth,
+@@ -139,8 +209,15 @@ XDestroyDrawable(struct drisw_drawable * pdp, Display * dpy, XID drawable)
+    if (pdp->ximage)
+       XDestroyImage(pdp->ximage);
+ 
+-   if (pdp->shminfo.shmid > 0)
+-      XShmDetach(dpy, &pdp->shminfo);
++   bool detached = false;
++   for (unsigned i = 0; i < DRISW_MAX_SHM_ATTACHMENTS; i++) {
++      if (pdp->shm[i].shmseg) {
++         detach_shm(dpy, &pdp->shm[i]);
++         detached = true;
++      }
++   }
++   if (detached)
++      XFlush(dpy);
+ 
+    XFreeGC(dpy, pdp->gc);
+ }
+diff --git a/src/glx/drisw_priv.h b/src/glx/drisw_priv.h
+index 1cc5504c916..7a396819832 100644
+--- a/src/glx/drisw_priv.h
++++ b/src/glx/drisw_priv.h
+@@ -40,6 +40,16 @@ struct drisw_screen
+    bool kopper;
+ };
+ 
++#define DRISW_MAX_SHM_ATTACHMENTS 4
++
++/* Cached XShm attachment for a SysV segment (0 = unused). */
++struct drisw_shm_attachment
++{
++   int shmid;
++   ShmSeg shmseg;
++   uint64_t last_use;
++};
++
+ struct drisw_drawable
+ {
+    __GLXDRIdrawable base;
+@@ -48,6 +58,8 @@ struct drisw_drawable
+    struct glx_config *config;
+    XImage *ximage;
+    XShmSegmentInfo shminfo;
++   struct drisw_shm_attachment shm[DRISW_MAX_SHM_ATTACHMENTS];
++   uint64_t shm_clock;
+    int xDepth;
+    int swapInterval;
+ 

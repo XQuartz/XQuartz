@@ -1,0 +1,27 @@
+From 73baa8a6866da1e7081bf1f0dbddd96e397755ef Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Mon, 28 Dec 2026 00:14:30 -0800
+Subject: [PATCH] glx: Initialize the drawable origin when drisw XGetGeometry()
+ fails
+
+get_drawable_geometry() returns the origin together with the size. A failed XGetGeometry() left the origin unset while
+the size fell back to 1x1. The origin now falls back to 0,0, so every output of the function has a defined value.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/drisw_glx.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/glx/drisw_glx.c b/src/glx/drisw_glx.c
+index 189c722433c..216cd9fd2e2 100644
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -245,6 +245,7 @@ get_drawable_geometry(struct dri_drawable * draw,
+     * returning 0x0 causes drivers to try allocating zero-sized textures.
+     */
+    uw = uh = 1;
++   *x = *y = 0;
+    XGetGeometry(dpy, drawable, &root, x, y, &uw, &uh, &bw, &depth);
+    *w = uw;
+    *h = uh;

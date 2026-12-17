@@ -1,0 +1,54 @@
+From 49dcd74cdff9b27d5afe8bf3c2d651cc617683c8 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Mon, 28 Dec 2026 08:34:49 -0800
+Subject: [PATCH] glx: Try zink before llvmpipe on macOS versions where AppleGL
+ does not work
+
+On macOS 26.0 through 26.5, GLX does not elect AppleGL, and drisw rendered with llvmpipe. GLX now marks zink as
+inferred on those versions. drisw tries a zink screen first, which presents by copying through the sw winsys. An
+inferred zink does not log, and it does not take a CPU Vulkan device. When no Vulkan implementation makes a screen,
+GLX retries with llvmpipe.
+
+MESA_LOADER_DRIVER_OVERRIDE and GALLIUM_DRIVER still select a driver explicitly, and skip the inference.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/drisw_glx.c | 4 ++--
+ src/glx/glxext.c    | 4 +++-
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/glx/drisw_glx.c b/src/glx/drisw_glx.c
+index ae9fd56d61f..597994bf751 100644
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -795,10 +795,10 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+    priv->driver = kopper_wsi ? GLX_DRIVER_ZINK_YES : GLX_DRIVER_SW;
+ 
+ #if DETECT_OS_APPLE
+-   /* glxext.c sets GLX_DRIVER_ZINK_YES from the environment.  The frontend reads this flag only. */
++   /* glxext.c sets the zink bits from the environment and the OS version.  The frontend reads this flag only. */
+    struct dri_loader_funcs apple_loader_funcs = *loader_funcs;
+ 
+-   apple_loader_funcs.zink = (glx_driver & GLX_DRIVER_ZINK_YES) != 0;
++   apple_loader_funcs.zink = glx_driver != 0;
+    loader_funcs = &apple_loader_funcs;
+ #endif
+ 
+diff --git a/src/glx/glxext.c b/src/glx/glxext.c
+index 8a3cc83dd13..85a2913f51b 100644
+--- a/src/glx/glxext.c
++++ b/src/glx/glxext.c
+@@ -1077,9 +1077,11 @@ __glXInitialize(Display * dpy)
+       } else if (__builtin_available(macOS 26.0, *)) {
+          /* AppleGL is not working on macOS 26.0 through 26.5
+           * (https://github.com/XQuartz/XQuartz/issues/446); skip its election and let the
+-          * screen-creation walk fall through to drisw / zink.
++          * screen-creation walk fall through to drisw.  drisw tries zink first and falls back to llvmpipe
++          * when no Vulkan implementation can make a screen.
+           * MESA_LOADER_DRIVER_OVERRIDE=applegl above is the escape hatch for testing.
+           */
++         glx_driver |= GLX_DRIVER_ZINK_INFER;
+       } else {
+          glx_driver |= GLX_DRIVER_APPLEGL;
+       }

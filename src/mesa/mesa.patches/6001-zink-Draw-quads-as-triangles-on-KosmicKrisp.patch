@@ -1,0 +1,32 @@
+From 8ff2a131f53808a7df3d2622aa475700cf03500a Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Sat, 19 Dec 2026 00:48:51 -0800
+Subject: [PATCH] zink: Draw quads as triangles on KosmicKrisp
+
+KosmicKrisp runs a geometry shader as compute work. A draw that used the quads emulation shader of zink therefore ended
+the render pass once for each draw.
+
+KosmicKrisp does not report quads as a supported primitive mode. The state tracker converts them to triangles, and a
+frame stays in one render pass.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/gallium/drivers/zink/zink_screen.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 4d4d7f77d6b..bc17f91c9ed 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -778,7 +778,9 @@ zink_init_screen_caps(struct zink_screen *screen)
+    }
+    {
+       uint32_t modes = BITFIELD_MASK(MESA_PRIM_COUNT);
+-      if (!screen->info.feats.features.geometryShader)
++      /* KosmicKrisp runs a geometry shader as compute work, which ends the render pass. */
++      if (!screen->info.feats.features.geometryShader ||
++          zink_driverid(screen) == VK_DRIVER_ID_MESA_KOSMICKRISP)
+          modes &= ~BITFIELD_BIT(MESA_PRIM_QUADS);
+       modes &= ~BITFIELD_BIT(MESA_PRIM_QUAD_STRIP);
+       modes &= ~BITFIELD_BIT(MESA_PRIM_POLYGON);

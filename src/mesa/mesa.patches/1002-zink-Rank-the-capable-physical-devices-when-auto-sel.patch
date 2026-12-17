@@ -1,0 +1,98 @@
+From c5347f4abbe54abbe17ffea260a09a73c0c3c91d Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Fri, 18 Dec 2026 00:38:11 -0800
+Subject: [PATCH] zink: Rank the capable physical devices when auto-selecting
+
+Without the MESA_device_select layer, the loader lists physical devices
+in an arbitrary order, so the first capable device may be a lower-tier
+GPU or expose an older Vulkan version. In that case, choose_pdev() now
+ranks capable devices by type (discrete, integrated, virtual, other,
+CPU), then by effective Vulkan major.minor version, and picks the
+highest-ranked device. Equal devices keep the loader's order.
+
+When MESA_device_select is loaded, choose_pdev() still picks the first
+capable device, preserving the order set by MESA_VK_DEVICE_SELECT and
+DRI_PRIME.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/gallium/drivers/zink/zink_screen.c | 49 ++++++++++++++++++++++++--
+ 1 file changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 8dd6325ff3e..5688f3fe1bb 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -1853,6 +1853,38 @@ zink_pdev_meets_requirements(const struct zink_screen *screen, VkPhysicalDevice
+    return rb2_feats.nullDescriptor && (have_timeline_ext || timeline_feats.timelineSemaphore);
+ }
+ 
++/* Rank physical devices by type (discrete > integrated > virtual > other > CPU),
++ * breaking ties by Vulkan major.minor version. Higher values are preferred.
++ */
++static uint64_t
++zink_pdev_rank(const struct zink_screen *screen, VkPhysicalDevice pdev)
++{
++   VkPhysicalDeviceProperties props;
++   VKSCR(GetPhysicalDeviceProperties)(pdev, &props);
++
++   unsigned type_rank;
++   switch (props.deviceType) {
++   case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
++      type_rank = 4;
++      break;
++   case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
++      type_rank = 3;
++      break;
++   case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
++      type_rank = 2;
++      break;
++   case VK_PHYSICAL_DEVICE_TYPE_CPU:
++      type_rank = 0;
++      break;
++   default:
++      type_rank = 1;
++      break;
++   }
++   /* Rank by zink's effective major.minor version, ignoring patch and variant bits. */
++   const uint32_t version = MIN2(props.apiVersion, screen->instance_info->loader_version);
++   return ((uint64_t)type_rank << 32) | (VK_API_VERSION_MAJOR(version) << 16) | VK_API_VERSION_MINOR(version);
++}
++
+ static int
+ zink_get_display_device(const struct zink_screen *screen, uint32_t pdev_count,
+                         const VkPhysicalDevice *pdevs, int64_t dev_major,
+@@ -1975,7 +2007,8 @@ choose_pdev(struct zink_screen *screen, int64_t dev_major, int64_t dev_minor, ui
+ 
+    } else {
+       /* The loader may list an unusable device first (for example, MoltenVK lacks
+-       * nullDescriptor). Pick the first device that meets zink's requirements.
++       * nullDescriptor). When MESA_device_select is active, pick the first device
++       * that meets zink's requirements; otherwise rank capable devices ourselves.
+        */
+       uint32_t pdev_count;
+       VkPhysicalDevice *pdevs;
+@@ -2010,9 +2043,21 @@ choose_pdev(struct zink_screen *screen, int64_t dev_major, int64_t dev_minor, ui
+       /* Fall back to pdevs[0] if no device qualifies so later checks report why it failed. */
+       screen->pdev = pdevs[0];
+       if (pdev_count > 1) {
++         /* Rank devices only when MESA_device_select is absent. Keep the first on ties. */
++         const bool rank_devices = !screen->instance_info->have_layer_MESA_device_select;
++         uint64_t best_rank = 0;
++         bool found = false;
+          for (uint32_t i = 0; i < pdev_count; i++) {
+-            if (zink_pdev_meets_requirements(screen, pdevs[i])) {
++            if (!zink_pdev_meets_requirements(screen, pdevs[i])) {
++               continue;
++            }
++            uint64_t rank = rank_devices ? zink_pdev_rank(screen, pdevs[i]) : 0;
++            if (!found || rank > best_rank) {
+                screen->pdev = pdevs[i];
++               best_rank = rank;
++               found = true;
++            }
++            if (!rank_devices) {
+                break;
+             }
+          }

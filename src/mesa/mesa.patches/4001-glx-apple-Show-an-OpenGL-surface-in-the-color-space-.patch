@@ -1,0 +1,71 @@
+From 5e732596f9742b0c309baadee31b059c203e30f3 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Fri, 11 Dec 2026 17:07:55 -0800
+Subject: [PATCH] glx/apple: Show an OpenGL surface in the color space of the
+ display
+
+The client labels the layer of an OpenGL surface with the color space of the main display when it sets the mask. The
+system then shows the values unchanged, and a GL window has the same colors as a plain X11 window. SkyLight labeled the
+layer sRGB on macOS 26 and later, and X11 windows are not color managed.
+
+The color space is copied before the transaction starts, because the call can wait for the window server.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/apple/apple_surface_mask.m | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/src/apple/apple_surface_mask.m b/src/apple/apple_surface_mask.m
+index 5d9e73b9478..a23741bd17a 100644
+--- a/src/apple/apple_surface_mask.m
++++ b/src/apple/apple_surface_mask.m
+@@ -188,6 +188,25 @@
+    return mask;
+ }
+ 
++/* SkyLight labels the surface layer sRGB, so the system converts the content to the display.  X11 windows are not color
++ * managed, so the same values show with different colors in a plain window.  Label the layer with the color space of
++ * the main display, so that the system shows the values unchanged.  Only a CAMetalLayer has a color space.
++ */
++static void
++set_layer_colorspace(CALayer *layer, CGColorSpaceRef colorspace)
++{
++   CAMetalLayer *metal;
++
++   if (![layer isKindOfClass:[CAMetalLayer class]]) {
++      apple_log_debug("%s: unexpected layer class %s", __func__, object_getClassName(layer));
++      return;
++   }
++
++   metal = (CAMetalLayer *) layer;
++   if (metal.colorspace == NULL || !CFEqual(metal.colorspace, colorspace))
++      metal.colorspace = colorspace;
++}
++
+ /* Set the mask of the tracked layer from the last region, unless the layer already has it.  The mask uses the size
+  * from the server, because layer.bounds can lag after a resize.  The thread can have no run loop, so flush the
+  * transaction.
+@@ -233,14 +252,22 @@
+    }
+ 
+    if (layer != nil) {
++      /* Copy the color space outside the transaction, because the call can wait for the window server. */
++      CGColorSpaceRef colorspace = CGDisplayCopyColorSpace(CGMainDisplayID());
++
+       @autoreleasepool {
+          [CATransaction begin];
+          [CATransaction setDisableActions:YES];
+          layer.mask = make_mask(&r);
++         if (colorspace != NULL)
++            set_layer_colorspace(layer, colorspace);
+          [CATransaction commit];
+          [CATransaction flush];
+       }
+ 
++      if (colorspace != NULL)
++         CGColorSpaceRelease(colorspace);
++
+       pthread_mutex_lock(&mask_lock);
+       e = find_entry(uid);
+       if (e != NULL) {

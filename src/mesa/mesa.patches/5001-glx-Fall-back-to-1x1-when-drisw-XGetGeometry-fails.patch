@@ -1,0 +1,36 @@
+From ea59f013dd4338cb0dbd1eeb874be8c1a269367a Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Fri, 18 Dec 2026 08:04:05 -0800
+Subject: [PATCH] glx: Fall back to 1x1 when drisw XGetGeometry() fails
+
+When XGetGeometry() fails in get_drawable_geometry() (for example,
+because the window has been destroyed), uw and uh are left at their
+initial values. Initializing them to 0 causes the driver to request a
+zero-sized image, which Vulkan/zink does not allow.
+
+Initialize uw and uh to 1 instead so the loader reports a 1x1 drawable
+on failure.
+
+Fixes: ced5ef2cfb05 ("drisw_glx: handle XGetGeometry failure in get_drawable_geometry")
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/drisw_glx.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/glx/drisw_glx.c b/src/glx/drisw_glx.c
+index 6d6a02838ad..dc55c484b39 100644
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -164,7 +164,10 @@ get_drawable_geometry(struct dri_drawable * draw,
+ 
+    drawable = pdraw->xDrawable;
+ 
+-   uw = uh = 0;
++   /* Fall back to 1x1 if XGetGeometry() fails (e.g. for a destroyed window);
++    * returning 0x0 causes drivers to try allocating zero-sized textures.
++    */
++   uw = uh = 1;
+    XGetGeometry(dpy, drawable, &root, x, y, &uw, &uh, &bw, &depth);
+    *w = uw;
+    *h = uh;

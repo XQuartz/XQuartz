@@ -1,0 +1,285 @@
+From 5524ec2b0d279df57fee039c09416afed32f05cb Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Wed, 16 Dec 2026 16:30:22 -0800
+Subject: [PATCH] gallium/pipe-loader: Add a zink probe for the drisw loader
+
+Let the drisw frontend create a zink screen that uses the driconf schema of zink. The swrast descriptor carried the
+empty swrast schema, so the first driQueryOptionb() call of a zink screen asserted.
+
+On macOS, GLX sets dri_loader_funcs.zink when MESA_LOADER_DRIVER_OVERRIDE or GALLIUM_DRIVER asks for zink. Then
+drisw_init_screen() selects pipe_loader_sw_probe_dri_zink(). Other drivers keep the plain probe. Kopper presents through
+Vulkan WSI, so pipe_loader_sw_create_screen() gives its platform device no winsys. On macOS, GLX creates no kopper
+screen.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ docs/envvars.rst                              |  4 +++
+ .../auxiliary/pipe-loader/pipe_loader.h       |  8 +++++
+ .../auxiliary/pipe-loader/pipe_loader_sw.c    | 35 +++++++++++++++++--
+ src/gallium/frontends/dri/drisw.c             | 13 ++++++-
+ src/gallium/include/mesa_interface.h          |  3 ++
+ src/glx/drisw_glx.c                           | 27 +++++++++++---
+ src/glx/glxext.c                              | 15 +++++---
+ 7 files changed, 93 insertions(+), 12 deletions(-)
+
+diff --git a/docs/envvars.rst b/docs/envvars.rst
+index 17d679938d9..5ad21bb2acf 100644
+--- a/docs/envvars.rst
++++ b/docs/envvars.rst
+@@ -1233,6 +1233,10 @@ Gallium environment variables
+ 
+    useful in combination with :envvar:`LIBGL_ALWAYS_SOFTWARE` = ``true`` for
+    choosing one of the software renderers ``softpipe`` or ``llvmpipe``.
++   On macOS, ``zink`` selects zink on the drisw loader, as
++   :envvar:`MESA_LOADER_DRIVER_OVERRIDE` = ``zink`` does, and any value
++   keeps the GLX client from electing AppleGL.  GLX reads both variables
++   once, when it opens the display.
+ 
+ .. envvar:: GALLIUM_LOG_FILE
+ 
+diff --git a/src/gallium/auxiliary/pipe-loader/pipe_loader.h b/src/gallium/auxiliary/pipe-loader/pipe_loader.h
+index eda16a71692..9ed7742da81 100644
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader.h
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader.h
+@@ -146,6 +146,14 @@ bool
+ pipe_loader_sw_probe_dri(struct pipe_loader_device **devs,
+                          const struct drisw_loader_funcs *drisw_lf);
+ 
++/**
++ * Like pipe_loader_sw_probe_dri(), but the device creates a zink screen that presents through the loader's
++ * put_image functions. Returns false when zink is not built.
++ */
++bool
++pipe_loader_sw_probe_dri_zink(struct pipe_loader_device **devs,
++                              const struct drisw_loader_funcs *drisw_lf);
++
+ /**
+  * Initialize vk dri device give the drisw_loader_funcs.
+  *
+diff --git a/src/gallium/auxiliary/pipe-loader/pipe_loader_sw.c b/src/gallium/auxiliary/pipe-loader/pipe_loader_sw.c
+index 9da73881613..7e17bd189d6 100644
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader_sw.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_sw.c
+@@ -147,8 +147,9 @@ pipe_loader_vk_probe_init_common(struct pipe_loader_sw_device *sdev)
+ #endif
+ 
+ #ifdef HAVE_DRI
+-bool
+-pipe_loader_sw_probe_dri(struct pipe_loader_device **devs, const struct drisw_loader_funcs *drisw_lf)
++static bool
++pipe_loader_sw_probe_dri_common(struct pipe_loader_device **devs, const struct drisw_loader_funcs *drisw_lf,
++                                bool zink)
+ {
+    struct pipe_loader_sw_device *sdev = CALLOC_STRUCT(pipe_loader_sw_device);
+    int i;
+@@ -159,6 +160,15 @@ pipe_loader_sw_probe_dri(struct pipe_loader_device **devs, const struct drisw_lo
+    if (!pipe_loader_sw_probe_init_common(sdev))
+       goto fail;
+ 
++#if defined(HAVE_ZINK)
++   if (zink) {
++      /* The zink driconf schema is not the empty swrast one, and drirc entries match on "zink". */
++      sdev->base.driver_name = "zink";
++      sdev->base.ops = &pipe_loader_vk_ops;
++      sdev->dd = &kopper_driver_descriptors;
++   }
++#endif
++
+    for (i = 0; sdev->dd->winsys[i].name; i++) {
+       if (strcmp(sdev->dd->winsys[i].name, "dri") == 0) {
+          sdev->ws = sdev->dd->winsys[i].create_winsys_dri(drisw_lf);
+@@ -175,6 +185,23 @@ fail:
+    FREE(sdev);
+    return false;
+ }
++
++bool
++pipe_loader_sw_probe_dri(struct pipe_loader_device **devs, const struct drisw_loader_funcs *drisw_lf)
++{
++   return pipe_loader_sw_probe_dri_common(devs, drisw_lf, false);
++}
++
++bool
++pipe_loader_sw_probe_dri_zink(struct pipe_loader_device **devs, const struct drisw_loader_funcs *drisw_lf)
++{
++#ifdef HAVE_ZINK
++   return pipe_loader_sw_probe_dri_common(devs, drisw_lf, true);
++#else
++   return false;
++#endif
++}
++
+ #ifdef HAVE_ZINK
+ bool
+ pipe_loader_vk_probe_dri(struct pipe_loader_device **devs)
+@@ -359,7 +386,9 @@ pipe_loader_sw_create_screen(struct pipe_loader_device *dev,
+    struct pipe_loader_sw_device *sdev = pipe_loader_sw_device(dev);
+    struct pipe_screen *screen;
+ 
+-   screen = sdev->dd->create_screen(sdev->ws, config, sw_vk);
++   /* kopper presents through Vulkan WSI and has no use for a winsys. */
++   struct sw_winsys *ws = dev->type == PIPE_LOADER_DEVICE_PLATFORM ? NULL : sdev->ws;
++   screen = sdev->dd->create_screen(ws, config, sw_vk);
+ 
+    return screen ? debug_screen_wrap(screen) : NULL;
+ }
+diff --git a/src/gallium/frontends/dri/drisw.c b/src/gallium/frontends/dri/drisw.c
+index 47e5dc182cb..c3d4c2b85e0 100644
+--- a/src/gallium/frontends/dri/drisw.c
++++ b/src/gallium/frontends/dri/drisw.c
+@@ -29,6 +29,8 @@
+ #include "mesa_interface.h"
+ #include "git_sha1.h"
+ #include "util/format/u_format.h"
++#include "util/detect_os.h"
++#include "util/u_debug.h"
+ #include "util/u_memory.h"
+ #include "util/u_inlines.h"
+ #include "util/box.h"
+@@ -515,7 +517,16 @@ drisw_init_screen(struct dri_screen *screen, bool driver_name_is_inferred)
+    if (screen->fd != -1)
+       success = pipe_loader_sw_probe_kms(&screen->dev, screen->fd);
+ #endif
+-   if (!success)
++#if DETECT_OS_APPLE
++   /* Vulkan has no X11 surface on macOS, so zink renders and the result is copied to the window.  The loader
++    * decides. */
++   const bool want_zink = screen->loader.zink;
++#else
++   const bool want_zink = false;
++#endif
++   if (!success && want_zink)
++      success = pipe_loader_sw_probe_dri_zink(&screen->dev, lf);
++   else if (!success)
+       success = pipe_loader_sw_probe_dri(&screen->dev, lf);
+ 
+    if (success)
+diff --git a/src/gallium/include/mesa_interface.h b/src/gallium/include/mesa_interface.h
+index 76ee1ba2430..568cbb80db2 100644
+--- a/src/gallium/include/mesa_interface.h
++++ b/src/gallium/include/mesa_interface.h
+@@ -774,6 +774,9 @@ struct dri_loader_funcs {
+    const __DRIswrastLoaderExtension *swrast;
+    const __DRImutableRenderBufferLoaderExtension *mutable_render_buffer;
+    const struct __DRIkopperLoaderExtensionRec *kopper;
++   /* Only set by the macOS GLX loader: the loader decided that the drisw frontend makes a zink screen.  The loader
++    * decides once, and the frontend reads no environment for it. */
++   bool zink;
+ };
+ 
+ /* Mesa-internal interface between the GLX, GBM, and EGL DRI driver loaders, and
+diff --git a/src/glx/drisw_glx.c b/src/glx/drisw_glx.c
+index 216cd9fd2e2..ae9fd56d61f 100644
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -47,6 +47,7 @@
+ #include <assert.h>
+ #include <vulkan/vulkan_core.h>
+ #include <vulkan/vulkan_xcb.h>
++#include "util/detect_os.h"
+ #include "util/u_debug.h"
+ #include "util/log.h"
+ #include "kopper_interface.h"
+@@ -769,7 +770,13 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+ 
+    /* this is only relevant if zink bits are set */
+    glx_driver &= (GLX_DRIVER_ZINK_INFER | GLX_DRIVER_ZINK_YES);
+-   const char *driver = glx_driver && !kopper_disable ? "zink" : "swrast";
++#if DETECT_OS_APPLE
++   /* No Vulkan driver on macOS has an XCB surface, so kopper cannot present. Zink presents through drisw instead. */
++   const bool kopper_wsi = false;
++#else
++   const bool kopper_wsi = glx_driver != 0;
++#endif
++   const char *driver = kopper_wsi && !kopper_disable ? "zink" : "swrast";
+ 
+    psc = calloc(1, sizeof *psc);
+    if (psc == NULL)
+@@ -777,7 +784,7 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+    psc->kopper = !strcmp(driver, "zink");
+    psc->base.driverName = strdup(driver);
+ 
+-   if (glx_driver)
++   if (kopper_wsi)
+       loader_funcs = &loader_funcs_noshm;
+ #ifdef HAVE_SYS_SHM_H
+    else if (!x11_xcb_display_supports_xshm(XGetXCBConnection(priv->dpy), &xshm_opcode))
+@@ -785,7 +792,15 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+ #endif
+    else
+       loader_funcs = &loader_funcs_shm;
+-   priv->driver = glx_driver ? GLX_DRIVER_ZINK_YES : GLX_DRIVER_SW;
++   priv->driver = kopper_wsi ? GLX_DRIVER_ZINK_YES : GLX_DRIVER_SW;
++
++#if DETECT_OS_APPLE
++   /* glxext.c sets GLX_DRIVER_ZINK_YES from the environment.  The frontend reads this flag only. */
++   struct dri_loader_funcs apple_loader_funcs = *loader_funcs;
++
++   apple_loader_funcs.zink = (glx_driver & GLX_DRIVER_ZINK_YES) != 0;
++   loader_funcs = &apple_loader_funcs;
++#endif
+ 
+    if (!dri_screen_init(&psc->base, priv, screen, -1, loader_funcs, driver_name_is_inferred)) {
+       if (!glx_driver || !driver_name_is_inferred)
+@@ -799,7 +814,7 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+    psp->createDrawable = driswCreateDrawable;
+    psp->swapBuffers = driswSwapBuffers;
+ 
+-   if (!glx_driver)
++   if (!kopper_wsi)
+       psp->copySubBuffer = drisw_copy_sub_buffer;
+ 
+    if (psc->kopper) {
+@@ -828,7 +843,11 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+    free(psc);
+ 
+    if (glx_driver & GLX_DRIVER_ZINK_YES && !driver_name_is_inferred)
++#if DETECT_OS_APPLE
++      CriticalErrorMessageF("failed to load driver: zink\n");
++#else
+       CriticalErrorMessageF("failed to load driver: %s\n", driver);
++#endif
+ 
+    return NULL;
+ }
+diff --git a/src/glx/glxext.c b/src/glx/glxext.c
+index 76c3e086a70..8a3cc83dd13 100644
+--- a/src/glx/glxext.c
++++ b/src/glx/glxext.c
+@@ -991,6 +991,16 @@ __glXInitialize(Display * dpy)
+    enum glx_driver glx_driver = 0;
+    const char *env = os_get_option("MESA_LOADER_DRIVER_OVERRIDE");
+ 
++   /* drisw_glx.c takes the zink decision from these bits and reads no environment. */
++   bool zink_requested = env && !strcmp(env, "zink");
++#if DETECT_OS_APPLE
++   /* No Vulkan driver on macOS has an XCB surface, so GALLIUM_DRIVER=zink is an explicit request for zink on drisw. */
++   const char *gallium_driver = os_get_option("GALLIUM_DRIVER");
++   zink_requested |= gallium_driver && !strcmp(gallium_driver, "zink");
++#endif
++   if (zink_requested)
++      glx_driver |= GLX_DRIVER_ZINK_YES;
++
+ #if defined(GLX_DIRECT_RENDERING)
+    Bool glx_direct = !debug_get_bool_option("LIBGL_ALWAYS_INDIRECT", false);
+ #if !DETECT_OS_APPLE
+@@ -1000,9 +1010,6 @@ __glXInitialize(Display * dpy)
+    Bool kopper = !debug_get_bool_option("LIBGL_KOPPER_DISABLE", false);
+ #endif
+ 
+-   if (env && !strcmp(env, "zink"))
+-      glx_driver |= GLX_DRIVER_ZINK_YES;
+-
+    dpyPriv->drawHash = __glxHashCreate();
+ 
+    dpyPriv->zombieGLXDrawable = _mesa_pointer_set_create(NULL);
+@@ -1080,7 +1087,7 @@ __glXInitialize(Display * dpy)
+ #endif
+ #endif /* GLX_DIRECT_RENDERING */
+ 
+-   if (!AllocAndFetchScreenConfigs(dpy, dpyPriv, glx_driver, !env)) {
++   if (!AllocAndFetchScreenConfigs(dpy, dpyPriv, glx_driver, !env && !zink_requested)) {
+       Bool fail = True;
+ #if defined(GLX_DIRECT_RENDERING)
+       if (glx_driver & GLX_DRIVER_ZINK_INFER) {
