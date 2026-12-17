@@ -1,0 +1,32 @@
+From 6789ff8aafd864aa78d2025c9e6d9ef02d2b1b11 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Thu, 17 Dec 2026 08:12:03 -0800
+Subject: [PATCH] zink: Keep the Vulkan loader rpath when installing libgallium
+
+meson removes an rpath from the installed library when the rpath equals
+a directory that meson also added for linking. With a prefix such as
+/opt/X11, vulkan-loader-rpath equals the library directory, so the
+installed libgallium lost the rpath and dlopen() of
+@rpath/libvulkan.1.dylib failed. Set install_rpath so that the install
+keeps it.
+
+Fixes: c26d3301b26 ("zink: Address libvulkan.1.dylib dlopen failure on macOS")
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/gallium/targets/dri/meson.build | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/gallium/targets/dri/meson.build b/src/gallium/targets/dri/meson.build
+index 2c0e19cd478..c6220cd2651 100644
+--- a/src/gallium/targets/dri/meson.build
++++ b/src/gallium/targets/dri/meson.build
+@@ -63,6 +63,8 @@ libgallium_dri = shared_library(
+     driver_panfrost, driver_iris, driver_lima, driver_zink, driver_d3d12,
+     driver_asahi, driver_crocus, driver_rocket, driver_ethosu, driver_earthqaic
+   ],
++  # meson drops the rpath it finds in link_args at install when it equals a library directory, so install it again.
++  install_rpath : with_gallium_zink and host_machine.system() == 'darwin' ? with_vulkan_loader_rpath : '',
+   install : true,
+   name_suffix : libname_suffix,
+ )

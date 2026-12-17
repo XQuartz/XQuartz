@@ -1,0 +1,31 @@
+From 769c4aa9328e811d456fd55f9221e3f71ff0a4ce Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Thu, 17 Dec 2026 10:43:46 -0800
+Subject: [PATCH] glx: Drop dead GLX_USE_APPLEGL guard in __glXCopyContext
+
+The guarded if (gc->isDirect) block in __glXCopyContext() had an empty
+body containing only a placeholder comment. Remove it.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/glxcmds.c | 6 ------
+ 1 file changed, 6 deletions(-)
+
+diff --git a/src/glx/glxcmds.c b/src/glx/glxcmds.c
+index 77c09d3e282..5c30f04dd5b 100644
+--- a/src/glx/glxcmds.c
++++ b/src/glx/glxcmds.c
+@@ -639,12 +639,6 @@ __glXCopyContext(Display *dpy, struct glx_context *source,
+       return;
+    }
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
+-   if (gc->isDirect) {
+-      /* NOT_DONE: This does not work yet */
+-   }
+-#endif
+-
+    /*
+     ** If the source is the current context, send its tag so that the context
+     ** can be flushed before the copy.

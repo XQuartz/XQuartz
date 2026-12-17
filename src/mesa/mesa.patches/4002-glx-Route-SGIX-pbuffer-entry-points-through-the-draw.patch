@@ -1,0 +1,68 @@
+From 81170857a3de065def2199a0888466661b13913e Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Thu, 17 Dec 2026 19:28:43 -0800
+Subject: [PATCH] glx: Route SGIX pbuffer entry points through the drawable
+ vtable
+
+glXCreateGLXPbufferSGIX and glXQueryGLXPbufferSGIX called the GLX
+protocol helpers directly, which fails on AppleGL where pbuffers are
+managed client-side rather than by the X server.
+
+Dispatch both entry points through drawable_vtable->create_pbuffer and
+drawable_vtable->query_drawable, matching glXCreatePbuffer and
+glXQueryDrawable.
+
+Closes: https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17247
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/glx_pbuffer.c | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/src/glx/glx_pbuffer.c b/src/glx/glx_pbuffer.c
+index 87dbed91300..0640b55b3a6 100644
+--- a/src/glx/glx_pbuffer.c
++++ b/src/glx/glx_pbuffer.c
+@@ -642,10 +642,19 @@ glXCreateGLXPbufferSGIX(Display * dpy, GLXFBConfigSGIX config,
+                         unsigned int width, unsigned int height,
+                         int *attrib_list)
+ {
++   struct glx_config *cfg = (struct glx_config *) config;
++   struct glx_screen *psc;
+    size_t num_pairs = 0;
+-   GLXDrawable pbuffer;
++   GLXPbuffer pbuffer;
+    int *attribs;
+ 
++   if (cfg == NULL)
++      return None;
++
++   psc = GetGLXScreenConfigs(dpy, cfg->screen);
++   if (psc == NULL)
++      return None;
++
+    if (attrib_list) {
+       while (attrib_list[num_pairs * 2] != None)
+          num_pairs++;
+@@ -666,8 +675,7 @@ glXCreateGLXPbufferSGIX(Display * dpy, GLXFBConfigSGIX config,
+    attribs[2 * num_pairs + 3] = height;
+    attribs[2 * num_pairs + 4] = None;
+ 
+-   pbuffer = CreateDrawable(dpy, (struct glx_config *) config, None,
+-                            GLX_PBUFFER_BIT, attribs);
++   pbuffer = psc->drawable_vtable->create_pbuffer(dpy, (GLXFBConfig) config, attribs);
+    free(attribs);
+ 
+    return (GLXPbufferSGIX) pbuffer;
+@@ -734,7 +742,10 @@ _GLX_PUBLIC void
+ glXQueryGLXPbufferSGIX(Display * dpy, GLXPbufferSGIX drawable,
+                        int attribute, unsigned int *value)
+ {
+-   __glXQueryDrawable(dpy, drawable, attribute, value);
++   struct glx_screen *psc = any_screen(dpy);
++
++   if (psc)
++      psc->drawable_vtable->query_drawable(dpy, drawable, attribute, value);
+ }
+ 
+ /**

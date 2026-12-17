@@ -1,0 +1,854 @@
+From 3daf2f5b6a0e33de764060db4df993820446352f Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Wed, 16 Dec 2026 23:57:07 -0800
+Subject: [PATCH] glx: Dispatch shared GLX extension entry points through
+ vtables
+
+GLX_USE_APPLEGL only indicates that the AppleGL backend is compiled in,
+not that it is the only backend in libGL. Compiling out the swap
+control, video sync, OML sync control, copy-sub-buffer, and
+texture-from-pixmap entry points in glxcmds.c left drisw and zink
+screens on macOS without working implementations.
+
+Always build these entry points and dispatch backend-specific behavior
+through vtables:
+
+- Add optional set_swap_interval and get_swap_interval slots to
+  glx_context_vtable, implemented by AppleGL using CGL.
+- Add swap_interval_ext, copy_sub_buffer, bind_tex_image, and
+  release_tex_image slots to glx_drawable_vtable. Protocol and DRI
+  backends keep the existing implementations as defaults, while AppleGL
+  provides its CGL swap interval hook and no-ops for the other three so
+  no unsupported requests are sent to the X server.
+- On AppleGL displays, glXSwapBuffersMscOML returns -1 (the extension's
+  failure value) and the remaining sync entry points fail because the
+  screen provides no DRI drawable hooks.
+
+Remove the now-unused src/glx/apple/glx_empty.c.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/apple/apple_glx_context.h       |   5 +
+ src/glx/apple/apple_glx_swap_interval.c |  66 +++-----
+ src/glx/apple/glx_empty.c               | 206 ------------------------
+ src/glx/apple/meson.build               |   1 -
+ src/glx/applegl_glx.c                   |  37 +++++
+ src/glx/glx_pbuffer.c                   |  28 ++--
+ src/glx/glxclient.h                     |  28 ++++
+ src/glx/glxcmds.c                       |  74 ++++++---
+ src/glx/meson.build                     |   2 +-
+ 9 files changed, 160 insertions(+), 287 deletions(-)
+ delete mode 100644 src/glx/apple/glx_empty.c
+
+diff --git a/src/glx/apple/apple_glx_context.h b/src/glx/apple/apple_glx_context.h
+index 508abc372f9..4ebddbbe809 100644
+--- a/src/glx/apple/apple_glx_context.h
++++ b/src/glx/apple/apple_glx_context.h
+@@ -107,4 +107,9 @@ bool apple_glx_context_get_swap_interval(void *ptr, int *interval);
+ /* Defined in apple_glx_swap_interval.c. */
+ struct glx_context *apple_glx_get_current_context(void);
+ 
++/* Defined in apple_glx_swap_interval.c for the AppleGL vtables. */
++int apple_glx_set_swap_interval(struct glx_context *gc, int interval);
++int apple_glx_get_swap_interval(struct glx_context *gc);
++void apple_glx_swap_interval_ext(Display *dpy, GLXDrawable drawable, int interval);
++
+ #endif /*APPLE_GLX_CONTEXT_H */
+diff --git a/src/glx/apple/apple_glx_swap_interval.c b/src/glx/apple/apple_glx_swap_interval.c
+index ec55de0be52..29c070c991d 100644
+--- a/src/glx/apple/apple_glx_swap_interval.c
++++ b/src/glx/apple/apple_glx_swap_interval.c
+@@ -10,8 +10,6 @@
+  * of CGL's kCGLCPSwapInterval context parameter.
+  */
+ 
+-#include <limits.h>
+-
+ #include "glxclient.h"
+ #include "glxextensions.h"
+ #include "glx_error.h"
+@@ -45,7 +43,7 @@ apple_glx_get_current_context(void)
+ }
+ 
+ /**
+- * Common back end for the swap-control entry points.
++ * Set the CGL swap interval of a context.
+  *
+  * A negative interval is rejected rather than passed through, since CGL
+  * would wrap it to a very large interval; GLX_EXT_swap_control_tear is
+@@ -54,13 +52,8 @@ apple_glx_get_current_context(void)
+  * wrapping around into no-vsync.
+  */
+ static int
+-set_swap_interval(int interval)
++set_context_swap_interval(struct glx_context *gc, int interval)
+ {
+-   struct glx_context *gc = apple_glx_get_current_context();
+-
+-   if (!gc)
+-      return GLX_BAD_CONTEXT;
+-
+    if (interval < 0)
+       return GLX_BAD_VALUE;
+ 
+@@ -73,55 +66,34 @@ set_swap_interval(int interval)
+    return 0;
+ }
+ 
+-/*
+-** GLX_SGI_swap_control
+-*/
++/**
++ * glx_context_vtable::set_swap_interval, for GLX_SGI_swap_control and
++ * GLX_MESA_swap_control.  The callers check the range of the interval.
++ */
+ int
+-glXSwapIntervalSGI(int interval)
++apple_glx_set_swap_interval(struct glx_context *gc, int interval)
+ {
+-   /* Unlike the MESA and EXT variants, SGI_swap_control cannot disable
+-    * vsync.  Check the context first so a bad-context error takes
+-    * precedence, matching the DRI implementation in glxcmds.c.
+-    */
+-   if (!apple_glx_get_current_context())
++   if (!gc->driContext)
+       return GLX_BAD_CONTEXT;
+ 
+-   if (interval <= 0)
+-      return GLX_BAD_VALUE;
+-
+-   return set_swap_interval(interval);
+-}
+-
+-
+-/*
+-** GLX_MESA_swap_control
+-*/
+-int
+-glXSwapIntervalMESA(unsigned int interval)
+-{
+-   /* Reject rather than clamp here, matching the DRI implementation;
+-    * anything in range is clamped by set_swap_interval().
+-    */
+-   if (interval > INT_MAX)
+-      return GLX_BAD_VALUE;
+-
+-   return set_swap_interval(interval);
++   return set_context_swap_interval(gc, interval);
+ }
+ 
+ 
+ /**
++ * glx_context_vtable::get_swap_interval.
++ *
+  * Note that CGL defaults kCGLCPSwapInterval to 1, whereas
+  * MESA_swap_control specifies a default of 0.  Report what CGL is
+  * actually doing rather than forcing 0 at context creation, which would
+  * silently un-vsync every existing AppleGL application.
+  */
+ int
+-glXGetSwapIntervalMESA(void)
++apple_glx_get_swap_interval(struct glx_context *gc)
+ {
+-   struct glx_context *gc = apple_glx_get_current_context();
+    int interval;
+ 
+-   if (!gc)
++   if (!gc->driContext)
+       return 0;
+ 
+    if (!apple_glx_context_get_swap_interval(gc->driContext, &interval))
+@@ -131,12 +103,14 @@ glXGetSwapIntervalMESA(void)
+ }
+ 
+ 
+-/*
+-** GLX_EXT_swap_control
+-*/
++/**
++ * glx_drawable_vtable::swap_interval_ext.
++ */
+ void
+-glXSwapIntervalEXT(Display * dpy, GLXDrawable drawable, int interval)
++apple_glx_swap_interval_ext(Display * dpy, GLXDrawable drawable, int interval)
+ {
++   struct glx_context *gc = apple_glx_get_current_context();
++
+    (void) drawable;
+ 
+    /* CGL only exposes the swap interval per context, not per drawable,
+@@ -146,6 +120,6 @@ glXSwapIntervalEXT(Display * dpy, GLXDrawable drawable, int interval)
+     * GLX_EXT_swap_control_tear is not advertised, so a negative interval
+     * is a BadValue.  Report it rather than dropping it silently.
+     */
+-   if (set_swap_interval(interval) == GLX_BAD_VALUE)
++   if (gc && set_context_swap_interval(gc, interval) == GLX_BAD_VALUE)
+       __glXSendError(dpy, BadValue, interval, 0, True);
+ }
+diff --git a/src/glx/apple/glx_empty.c b/src/glx/apple/glx_empty.c
+deleted file mode 100644
+index 88826f732a8..00000000000
+--- a/src/glx/apple/glx_empty.c
++++ /dev/null
+@@ -1,206 +0,0 @@
+-#include "glxclient.h"
+-#include "glxextensions.h"
+-#include "glxconfig.h"
+-
+-/* The swap control entry points are implemented against CGL in
+- * apple_glx_swap_interval.c rather than stubbed out here.
+- */
+-
+-/*
+-** GLX_SGI_video_sync
+-*/
+-int
+-glXGetVideoSyncSGI(unsigned int *count)
+-{
+-   (void) count;
+-   return GLX_BAD_CONTEXT;
+-}
+-
+-int
+-glXWaitVideoSyncSGI(int divisor, int remainder, unsigned int *count)
+-{
+-   (void) count;
+-   return GLX_BAD_CONTEXT;
+-}
+-
+-
+-/*
+-** GLX_OML_sync_control
+-*/
+-Bool
+-glXGetSyncValuesOML(Display * dpy, GLXDrawable drawable,
+-                    int64_t * ust, int64_t * msc, int64_t * sbc)
+-{
+-   (void) dpy;
+-   (void) drawable;
+-   (void) ust;
+-   (void) msc;
+-   (void) sbc;
+-   return False;
+-}
+-
+-int64_t
+-glXSwapBuffersMscOML(Display * dpy, GLXDrawable drawable,
+-                     int64_t target_msc, int64_t divisor, int64_t remainder)
+-{
+-   (void) dpy;
+-   (void) drawable;
+-   (void) target_msc;
+-   (void) divisor;
+-   (void) remainder;
+-   return 0;
+-}
+-
+-
+-Bool
+-glXWaitForMscOML(Display * dpy, GLXDrawable drawable,
+-                 int64_t target_msc, int64_t divisor,
+-                 int64_t remainder, int64_t * ust,
+-                 int64_t * msc, int64_t * sbc)
+-{
+-   (void) dpy;
+-   (void) drawable;
+-   (void) target_msc;
+-   (void) divisor;
+-   (void) remainder;
+-   (void) ust;
+-   (void) msc;
+-   (void) sbc;
+-   return False;
+-}
+-
+-
+-Bool
+-glXWaitForSbcOML(Display * dpy, GLXDrawable drawable,
+-                 int64_t target_sbc, int64_t * ust,
+-                 int64_t * msc, int64_t * sbc)
+-{
+-   (void) dpy;
+-   (void) drawable;
+-   (void) target_sbc;
+-   (void) ust;
+-   (void) msc;
+-   (void) sbc;
+-   return False;
+-}
+-
+-
+-Bool
+-glXReleaseBuffersMESA(Display * dpy, GLXDrawable d)
+-{
+-   (void) dpy;
+-   (void) d;
+-   return False;
+-}
+-
+-
+-_X_EXPORT GLXPixmap
+-glXCreateGLXPixmapMESA(Display * dpy, XVisualInfo * visual,
+-                       Pixmap pixmap, Colormap cmap)
+-{
+-   (void) dpy;
+-   (void) visual;
+-   (void) pixmap;
+-   (void) cmap;
+-   return 0;
+-}
+-
+-
+-/**
+- * GLX_MESA_copy_sub_buffer
+- */
+-void
+-glXCopySubBufferMESA(Display * dpy, GLXDrawable drawable,
+-                     int x, int y, int width, int height)
+-{
+-   (void) dpy;
+-   (void) drawable;
+-   (void) x;
+-   (void) y;
+-   (void) width;
+-   (void) height;
+-}
+-
+-
+-_X_EXPORT void
+-glXQueryGLXPbufferSGIX(Display * dpy, GLXDrawable drawable,
+-                       int attribute, unsigned int *value)
+-{
+-   (void) dpy;
+-   (void) drawable;
+-   (void) attribute;
+-   (void) value;
+-}
+-
+-_X_EXPORT GLXDrawable
+-glXCreateGLXPbufferSGIX(Display * dpy, GLXFBConfig config,
+-                        unsigned int width, unsigned int height,
+-                        int *attrib_list)
+-{
+-   (void) dpy;
+-   (void) config;
+-   (void) width;
+-   (void) height;
+-   (void) attrib_list;
+-   return None;
+-}
+-
+-#if 0
+-/* GLX_SGIX_fbconfig */
+-_X_EXPORT int
+-glXGetFBConfigAttribSGIX(Display * dpy, void *config, int a, int *b)
+-{
+-   (void) dpy;
+-   (void) config;
+-   (void) a;
+-   (void) b;
+-   return 0;
+-}
+-
+-_X_EXPORT void *
+-glXChooseFBConfigSGIX(Display * dpy, int a, int *b, int *c)
+-{
+-   (void) dpy;
+-   (void) a;
+-   (void) b;
+-   (void) c;
+-   return NULL;
+-}
+-
+-_X_EXPORT GLXPixmap
+-glXCreateGLXPixmapWithConfigSGIX(Display * dpy, void *config, Pixmap p)
+-{
+-   (void) dpy;
+-   (void) config;
+-   (void) p;
+-   return None;
+-}
+-
+-_X_EXPORT GLXContext
+-glXCreateContextWithConfigSGIX(Display * dpy, void *config, int a,
+-                               GLXContext b, Bool c)
+-{
+-   (void) dpy;
+-   (void) config;
+-   (void) a;
+-   (void) b;
+-   (void) c;
+-   return NULL;
+-}
+-
+-_X_EXPORT XVisualInfo *
+-glXGetVisualFromFBConfigSGIX(Display * dpy, void *config)
+-{
+-   (void) dpy;
+-   (void) config;
+-   return NULL;
+-}
+-
+-_X_EXPORT void *
+-glXGetFBConfigFromVisualSGIX(Display * dpy, XVisualInfo * visinfo)
+-{
+-   (void) dpy;
+-   (void) visinfo;
+-   return NULL;
+-}
+-#endif
+diff --git a/src/glx/apple/meson.build b/src/glx/apple/meson.build
+index ed706127d28..f4478766960 100644
+--- a/src/glx/apple/meson.build
++++ b/src/glx/apple/meson.build
+@@ -27,7 +27,6 @@ files_libappleglx = files(
+   'apple_xgl_api_read.c',
+   'apple_xgl_api_stereo.c',
+   'apple_xgl_api_viewport.c',
+-  'glx_empty.c',
+ )
+ 
+ dep_xplugin = null_dep
+diff --git a/src/glx/applegl_glx.c b/src/glx/applegl_glx.c
+index 333dc79a3d5..24d19496c00 100644
+--- a/src/glx/applegl_glx.c
++++ b/src/glx/applegl_glx.c
+@@ -141,6 +141,8 @@ static const struct glx_context_vtable applegl_context_vtable = {
+    .wait_x              = applegl_wait_x,
+    .copy_context        = applegl_copy_context,
+    .swap_buffers        = applegl_swap_buffers,
++   .set_swap_interval   = apple_glx_set_swap_interval,
++   .get_swap_interval   = apple_glx_get_swap_interval,
+ };
+ 
+ static struct glx_context *
+@@ -529,6 +531,37 @@ applegl_destroy_glx_pixmap(Display *dpy, GLXPixmap glxpixmap)
+       __glXSendError(dpy, GLXBadPixmap, glxpixmap, X_GLXDestroyPixmap, false);
+ }
+ 
++/* CGL has no equivalent for these extensions. Keep them as no-ops so we do
++ * not send unsupported protocol requests to the X server.
++ */
++static void
++applegl_copy_sub_buffer(Display *dpy, GLXDrawable drawable, int x, int y, int width, int height)
++{
++   (void) dpy;
++   (void) drawable;
++   (void) x;
++   (void) y;
++   (void) width;
++   (void) height;
++}
++
++static void
++applegl_bind_tex_image(Display *dpy, GLXDrawable drawable, int buffer, const int *attrib_list)
++{
++   (void) dpy;
++   (void) drawable;
++   (void) buffer;
++   (void) attrib_list;
++}
++
++static void
++applegl_release_tex_image(Display *dpy, GLXDrawable drawable, int buffer)
++{
++   (void) dpy;
++   (void) drawable;
++   (void) buffer;
++}
++
+ static const struct glx_drawable_vtable applegl_drawable_vtable = {
+    .create_pbuffer     = applegl_create_pbuffer,
+    .destroy_pbuffer    = applegl_destroy_pbuffer,
+@@ -541,6 +574,10 @@ static const struct glx_drawable_vtable applegl_drawable_vtable = {
+    .query_drawable     = applegl_query_drawable,
+    .create_glx_pixmap  = applegl_create_glx_pixmap,
+    .destroy_glx_pixmap = applegl_destroy_glx_pixmap,
++   .swap_interval_ext  = apple_glx_swap_interval_ext,
++   .copy_sub_buffer    = applegl_copy_sub_buffer,
++   .bind_tex_image     = applegl_bind_tex_image,
++   .release_tex_image  = applegl_release_tex_image,
+ };
+ 
+ struct glx_screen *
+diff --git a/src/glx/glx_pbuffer.c b/src/glx/glx_pbuffer.c
+index 0640b55b3a6..556a3385318 100644
+--- a/src/glx/glx_pbuffer.c
++++ b/src/glx/glx_pbuffer.c
+@@ -45,11 +45,11 @@
+ 
+ /**
+  * For entry points that take only a GLXDrawable: find any glx_screen on the
+- * display so we can dispatch through its drawable_vtable.  Every screen on a
+- * display uses the same backend, so the first non-NULL screen suffices.
++ * display so we can dispatch through its drawable_vtable.  Screens on a
++ * display normally use the same backend, so the first non-NULL screen suffices.
+  */
+-static struct glx_screen *
+-any_screen(Display *dpy)
++struct glx_screen *
++__glXAnyScreen(Display *dpy)
+ {
+    struct glx_display *priv = __glXInitialize(dpy);
+    int n, i;
+@@ -715,7 +715,7 @@ __glXCreatePbuffer(Display * dpy, GLXFBConfig config, const int *attrib_list)
+ _GLX_PUBLIC void
+ glXDestroyPbuffer(Display * dpy, GLXPbuffer pbuf)
+ {
+-   any_screen(dpy)->drawable_vtable->destroy_pbuffer(dpy, pbuf);
++   __glXAnyScreen(dpy)->drawable_vtable->destroy_pbuffer(dpy, pbuf);
+ }
+ 
+ void
+@@ -732,7 +732,7 @@ _GLX_PUBLIC void
+ glXQueryDrawable(Display * dpy, GLXDrawable drawable,
+                  int attribute, unsigned int *value)
+ {
+-   any_screen(dpy)->drawable_vtable->query_drawable(dpy, drawable, attribute, value);
++   __glXAnyScreen(dpy)->drawable_vtable->query_drawable(dpy, drawable, attribute, value);
+ }
+ 
+ /**
+@@ -742,7 +742,7 @@ _GLX_PUBLIC void
+ glXQueryGLXPbufferSGIX(Display * dpy, GLXPbufferSGIX drawable,
+                        int attribute, unsigned int *value)
+ {
+-   struct glx_screen *psc = any_screen(dpy);
++   struct glx_screen *psc = __glXAnyScreen(dpy);
+ 
+    if (psc)
+       psc->drawable_vtable->query_drawable(dpy, drawable, attribute, value);
+@@ -754,7 +754,7 @@ glXQueryGLXPbufferSGIX(Display * dpy, GLXPbufferSGIX drawable,
+ _GLX_PUBLIC void
+ glXSelectEvent(Display * dpy, GLXDrawable drawable, unsigned long mask)
+ {
+-   any_screen(dpy)->drawable_vtable->select_event(dpy, drawable, mask);
++   __glXAnyScreen(dpy)->drawable_vtable->select_event(dpy, drawable, mask);
+ }
+ 
+ void
+@@ -775,7 +775,7 @@ __glXSelectEvent(Display * dpy, GLXDrawable drawable, unsigned long mask)
+ _GLX_PUBLIC void
+ glXGetSelectedEvent(Display * dpy, GLXDrawable drawable, unsigned long *mask)
+ {
+-   any_screen(dpy)->drawable_vtable->get_selected_event(dpy, drawable, mask);
++   __glXAnyScreen(dpy)->drawable_vtable->get_selected_event(dpy, drawable, mask);
+ }
+ 
+ void
+@@ -849,7 +849,7 @@ __glXCreateWindow(Display * dpy, GLXFBConfig config, Window win,
+ _GLX_PUBLIC void
+ glXDestroyPixmap(Display * dpy, GLXPixmap pixmap)
+ {
+-   any_screen(dpy)->drawable_vtable->destroy_pixmap(dpy, pixmap);
++   __glXAnyScreen(dpy)->drawable_vtable->destroy_pixmap(dpy, pixmap);
+ }
+ 
+ void
+@@ -862,7 +862,7 @@ __glXDestroyPixmap(Display * dpy, GLXPixmap pixmap)
+ _GLX_PUBLIC void
+ glXDestroyWindow(Display * dpy, GLXWindow win)
+ {
+-   any_screen(dpy)->drawable_vtable->destroy_window(dpy, win);
++   __glXAnyScreen(dpy)->drawable_vtable->destroy_window(dpy, win);
+ }
+ 
+ void
+@@ -966,7 +966,7 @@ __glXCreateGLXPixmap(Display * dpy, XVisualInfo * vis, Pixmap pixmap)
+ _GLX_PUBLIC void
+ glXDestroyGLXPixmap(Display * dpy, GLXPixmap glxpixmap)
+ {
+-   any_screen(dpy)->drawable_vtable->destroy_glx_pixmap(dpy, glxpixmap);
++   __glXAnyScreen(dpy)->drawable_vtable->destroy_glx_pixmap(dpy, glxpixmap);
+ }
+ 
+ void
+@@ -995,4 +995,8 @@ const struct glx_drawable_vtable glx_protocol_drawable_vtable = {
+    .query_drawable     = __glXQueryDrawable,
+    .create_glx_pixmap  = __glXCreateGLXPixmap,
+    .destroy_glx_pixmap = __glXDestroyGLXPixmap,
++   .swap_interval_ext  = __glXSwapIntervalEXT,
++   .copy_sub_buffer    = __glXCopySubBufferMESA,
++   .bind_tex_image     = __glXBindTexImageEXT,
++   .release_tex_image  = __glXReleaseTexImageEXT,
+ };
+diff --git a/src/glx/glxclient.h b/src/glx/glxclient.h
+index 5f2971dff92..3ffed6e17d7 100644
+--- a/src/glx/glxclient.h
++++ b/src/glx/glxclient.h
+@@ -241,6 +241,15 @@ struct glx_context_vtable {
+                         struct glx_context *dst,
+                         unsigned long mask);
+    void (*swap_buffers)(Display *dpy, GLXDrawable drawable);
++
++   /* Optional, unlike the slots above. When NULL, glxcmds.c falls back to
++    * the DRI drawable hooks or GLX protocol. Backends that store swap
++    * interval on the context (such as AppleGL) populate these:
++    * set_swap_interval returns 0 or a GLX error code; get_swap_interval
++    * returns the current interval (or 0 on failure).
++    */
++   int (*set_swap_interval)(struct glx_context *ctx, int interval);
++   int (*get_swap_interval)(struct glx_context *ctx);
+ };
+ 
+ /**
+@@ -523,6 +532,12 @@ struct glx_drawable_vtable {
+                          unsigned int *value);
+    GLXPixmap (*create_glx_pixmap)(Display *dpy, XVisualInfo *vis, Pixmap pixmap);
+    void (*destroy_glx_pixmap)(Display *dpy, GLXPixmap glxpixmap);
++
++   /* Required: every backend populates these; callers do not check for NULL. */
++   void (*swap_interval_ext)(Display *dpy, GLXDrawable drawable, int interval);
++   void (*copy_sub_buffer)(Display *dpy, GLXDrawable drawable, int x, int y, int width, int height);
++   void (*bind_tex_image)(Display *dpy, GLXDrawable drawable, int buffer, const int *attrib_list);
++   void (*release_tex_image)(Display *dpy, GLXDrawable drawable, int buffer);
+ };
+ 
+ struct glx_screen
+@@ -740,6 +755,12 @@ extern int __glXQueryDrawable(Display *dpy, GLXDrawable drawable,
+ extern GLXPixmap __glXCreateGLXPixmap(Display *dpy, XVisualInfo *vis,
+                                       Pixmap pixmap);
+ extern void __glXDestroyGLXPixmap(Display *dpy, GLXPixmap glxpixmap);
++extern void __glXSwapIntervalEXT(Display *dpy, GLXDrawable drawable, int interval);
++extern void __glXCopySubBufferMESA(Display *dpy, GLXDrawable drawable,
++                                   int x, int y, int width, int height);
++extern void __glXBindTexImageEXT(Display *dpy, GLXDrawable drawable, int buffer,
++                                 const int *attrib_list);
++extern void __glXReleaseTexImageEXT(Display *dpy, GLXDrawable drawable, int buffer);
+ 
+ extern const struct glx_drawable_vtable glx_protocol_drawable_vtable;
+ 
+@@ -832,6 +853,13 @@ GetGLXDRIDrawable(Display *dpy, GLXDrawable drawable);
+ 
+ extern struct glx_screen *GetGLXScreenConfigs(Display * dpy, int scrn);
+ 
++/* Return the first non-NULL glx_screen on the display, or NULL if GLX is
++ * unavailable. Used by entry points that only take a GLXDrawable to select a
++ * drawable_vtable; screens on a display normally share one backend, though a
++ * fallback backend can be mixed in if screen creation fails.
++ */
++extern struct glx_screen *__glXAnyScreen(Display *dpy);
++
+ #ifdef GLX_USE_APPLEGL
+ extern struct glx_screen *
+ applegl_create_screen(int screen, struct glx_display * priv);
+diff --git a/src/glx/glxcmds.c b/src/glx/glxcmds.c
+index 2bd193d6c0b..c8368484f54 100644
+--- a/src/glx/glxcmds.c
++++ b/src/glx/glxcmds.c
+@@ -16,14 +16,11 @@
+ #include "indirect.h"
+ #include "glx_error.h"
+ 
++#include "util/detect_os.h"
++
+ #ifdef GLX_DIRECT_RENDERING
+-#ifdef GLX_USE_APPLEGL
+-#include "apple/apple_glx_context.h"
+-#include "apple/apple_glx.h"
+-#else
+-#ifndef GLX_USE_WINDOWSGL
++#if !DETECT_OS_APPLE && !defined(GLX_USE_WINDOWSGL)
+ #include <X11/extensions/xf86vmode.h>
+-#endif /* GLX_USE_WINDOWSGL */
+ #endif
+ #endif
+ #include <limits.h>
+@@ -1552,7 +1549,6 @@ glXGetVisualFromFBConfig(Display * dpy, GLXFBConfig fbconfig)
+    return XGetVisualInfo(dpy, VisualIDMask, &visualTemplate, &count);
+ }
+ 
+-#ifndef GLX_USE_APPLEGL
+ /*
+ ** GLX_SGI_swap_control
+ */
+@@ -1576,6 +1572,9 @@ glXSwapIntervalSGI(int interval)
+       return GLX_BAD_VALUE;
+    }
+ 
++   if (gc->vtable->set_swap_interval)
++      return gc->vtable->set_swap_interval(gc, interval);
++
+ #ifdef GLX_DIRECT_RENDERING
+    if (gc->isDirect && psc && psc->driScreen.setSwapInterval) {
+       __GLXDRIdrawable *pdraw = GetGLXDRIDrawable(gc->currentDpy, gc->currentDrawable);
+@@ -1625,6 +1624,9 @@ glXSwapIntervalMESA(unsigned int interval)
+    if (interval > INT_MAX)
+       return GLX_BAD_VALUE;
+ 
++   if (gc != &dummyContext && gc->vtable->set_swap_interval)
++      return gc->vtable->set_swap_interval(gc, interval);
++
+    if (gc != &dummyContext && gc->isDirect) {
+       struct glx_screen *psc = gc->psc;
+       if (psc && psc->driScreen.setSwapInterval) {
+@@ -1652,6 +1654,9 @@ glXGetSwapIntervalMESA(void)
+ #ifdef GLX_DIRECT_RENDERING
+    struct glx_context *gc = __glXGetCurrentContext();
+ 
++   if (gc != &dummyContext && gc->vtable->get_swap_interval)
++      return gc->vtable->get_swap_interval(gc);
++
+    if (gc != &dummyContext && gc->isDirect) {
+       struct glx_screen *psc = gc->psc;
+       if (psc && psc->driScreen.getSwapInterval) {
+@@ -1672,6 +1677,15 @@ glXGetSwapIntervalMESA(void)
+ */
+ void
+ glXSwapIntervalEXT(Display *dpy, GLXDrawable drawable, int interval)
++{
++   struct glx_screen *psc = __glXAnyScreen(dpy);
++
++   if (psc)
++      psc->drawable_vtable->swap_interval_ext(dpy, drawable, interval);
++}
++
++void
++__glXSwapIntervalEXT(Display *dpy, GLXDrawable drawable, int interval)
+ {
+ #ifdef GLX_DIRECT_RENDERING
+    __GLXDRIdrawable *pdraw = GetGLXDRIDrawable(dpy, drawable);
+@@ -1771,8 +1785,6 @@ glXWaitVideoSyncSGI(int divisor, int remainder, unsigned int *count)
+    return GLX_BAD_CONTEXT;
+ }
+ 
+-#endif /* GLX_USE_APPLEGL */
+-
+ /*
+ ** GLX_SGIX_fbconfig
+ ** Many of these functions are aliased to GLX 1.3 entry points in the
+@@ -1816,7 +1828,6 @@ glXGetFBConfigFromVisualSGIX(Display * dpy, XVisualInfo * vis)
+    return (GLXFBConfigSGIX)config;
+ }
+ 
+-#ifndef GLX_USE_APPLEGL
+ /*
+ ** GLX_OML_sync_control
+ */
+@@ -1846,7 +1857,7 @@ glXGetSyncValuesOML(Display *dpy, GLXDrawable drawable,
+    return False;
+ }
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
++#if defined(GLX_DIRECT_RENDERING) && !DETECT_OS_APPLE
+ GLboolean
+ __glxGetMscRate(struct glx_screen *psc,
+       int32_t * numerator, int32_t * denominator)
+@@ -1924,7 +1935,7 @@ Bool
+ glXGetMscRateOML(Display * dpy, GLXDrawable drawable,
+                  int32_t * numerator, int32_t * denominator)
+ {
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) && !defined(GLX_USE_WINDOWSGL)
++#if defined(GLX_DIRECT_RENDERING) && !DETECT_OS_APPLE && !defined(GLX_USE_WINDOWSGL)
+    __GLXDRIdrawable *draw = GetGLXDRIDrawable(dpy, drawable);
+ 
+    if (draw == NULL)
+@@ -2050,6 +2061,16 @@ glXWaitForSbcOML(Display *dpy, GLXDrawable drawable, int64_t target_sbc,
+ void
+ glXCopySubBufferMESA(Display * dpy, GLXDrawable drawable,
+                      int x, int y, int width, int height)
++{
++   struct glx_screen *psc = __glXAnyScreen(dpy);
++
++   if (psc)
++      psc->drawable_vtable->copy_sub_buffer(dpy, drawable, x, y, width, height);
++}
++
++void
++__glXCopySubBufferMESA(Display * dpy, GLXDrawable drawable,
++                       int x, int y, int width, int height)
+ {
+    xGLXVendorPrivateReq *req;
+    struct glx_context *gc;
+@@ -2058,7 +2079,7 @@ glXCopySubBufferMESA(Display * dpy, GLXDrawable drawable,
+    INT32 *x_ptr, *y_ptr, *w_ptr, *h_ptr;
+    CARD8 opcode;
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
++#if defined(GLX_DIRECT_RENDERING)
+    __GLXDRIdrawable *pdraw = GetGLXDRIDrawable(dpy, drawable);
+    if (pdraw != NULL) {
+       struct glx_screen *psc = pdraw->psc;
+@@ -2115,6 +2136,16 @@ glXCopySubBufferMESA(Display * dpy, GLXDrawable drawable,
+ void
+ glXBindTexImageEXT(Display *dpy, GLXDrawable drawable, int buffer,
+                    const int *attrib_list)
++{
++   struct glx_screen *psc = __glXAnyScreen(dpy);
++
++   if (psc)
++      psc->drawable_vtable->bind_tex_image(dpy, drawable, buffer, attrib_list);
++}
++
++void
++__glXBindTexImageEXT(Display *dpy, GLXDrawable drawable, int buffer,
++                     const int *attrib_list)
+ {
+    xGLXVendorPrivateReq *req;
+    struct glx_context *gc = __glXGetCurrentContext();
+@@ -2176,6 +2207,15 @@ glXBindTexImageEXT(Display *dpy, GLXDrawable drawable, int buffer,
+ 
+ void
+ glXReleaseTexImageEXT(Display * dpy, GLXDrawable drawable, int buffer)
++{
++   struct glx_screen *psc = __glXAnyScreen(dpy);
++
++   if (psc)
++      psc->drawable_vtable->release_tex_image(dpy, drawable, buffer);
++}
++
++void
++__glXReleaseTexImageEXT(Display * dpy, GLXDrawable drawable, int buffer)
+ {
+    xGLXVendorPrivateReq *req;
+    struct glx_context *gc = __glXGetCurrentContext();
+@@ -2213,8 +2253,6 @@ glXReleaseTexImageEXT(Display * dpy, GLXDrawable drawable, int buffer)
+ 
+ /*@}*/
+ 
+-#endif /* GLX_USE_APPLEGL */
+-
+ /*
+ ** glXGetProcAddress support
+ */
+@@ -2289,10 +2327,6 @@ static const struct name_address_pair GLX_functions[] = {
+    /*** GLX 1.4 ***/
+    GLX_FUNCTION2(glXGetProcAddress, glXGetProcAddressARB),
+ 
+-   /* Both the DRI and AppleGL back ends implement swap control, so these
+-    * are unconditional; the AppleGL versions sit in
+-    * apple/apple_glx_swap_interval.c.
+-    */
+    /*** GLX_SGI_swap_control ***/
+    GLX_FUNCTION(glXSwapIntervalSGI),
+ 
+@@ -2303,7 +2337,6 @@ static const struct name_address_pair GLX_functions[] = {
+    /*** GLX_EXT_swap_control ***/
+    GLX_FUNCTION(glXSwapIntervalEXT),
+ 
+-#ifndef GLX_USE_APPLEGL
+    /*** GLX_SGI_video_sync ***/
+    GLX_FUNCTION(glXGetVideoSyncSGI),
+    GLX_FUNCTION(glXWaitVideoSyncSGI),
+@@ -2339,7 +2372,6 @@ static const struct name_address_pair GLX_functions[] = {
+    /*** GLX_EXT_texture_from_pixmap ***/
+    GLX_FUNCTION(glXBindTexImageEXT),
+    GLX_FUNCTION(glXReleaseTexImageEXT),
+-#endif
+ 
+ #if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
+    /*** DRI configuration ***/
+diff --git a/src/glx/meson.build b/src/glx/meson.build
+index 49e9fb991c9..78e33c33432 100644
+--- a/src/glx/meson.build
++++ b/src/glx/meson.build
+@@ -73,7 +73,7 @@ endif
+ if with_dri_platform == 'apple'
+   files_libglx += files('applegl_glx.c')
+   extra_libs_libglx += libappleglx
+-  # applegl_glx.c and glxcmds.c include apple/apple_glx_*.h, which reference deprecated CGL types.
++  # applegl_glx.c includes apple/apple_glx_*.h, which reference deprecated CGL types.
+   c_args_libglx += ['-DGL_SILENCE_DEPRECATION']
+ elif with_dri_platform == 'windows'
+   files_libglx += files('driwindows_glx.c')

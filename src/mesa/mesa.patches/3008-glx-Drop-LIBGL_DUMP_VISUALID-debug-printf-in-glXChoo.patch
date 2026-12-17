@@ -1,0 +1,39 @@
+From c1a7530105b4318d3a9daf874a65b172a7780acb Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Thu, 17 Dec 2026 19:51:59 -0800
+Subject: [PATCH] glx: Drop LIBGL_DUMP_VISUALID debug printf in glXChooseVisual
+
+Remove the AppleGL-only LIBGL_DUMP_VISUALID debug printf in
+glXChooseVisual() along with the util/u_debug.h include added for it.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/glxcmds.c | 7 -------
+ 1 file changed, 7 deletions(-)
+
+diff --git a/src/glx/glxcmds.c b/src/glx/glxcmds.c
+index 5c30f04dd5b..2bd193d6c0b 100644
+--- a/src/glx/glxcmds.c
++++ b/src/glx/glxcmds.c
+@@ -20,7 +20,6 @@
+ #ifdef GLX_USE_APPLEGL
+ #include "apple/apple_glx_context.h"
+ #include "apple/apple_glx.h"
+-#include "util/u_debug.h"
+ #else
+ #ifndef GLX_USE_WINDOWSGL
+ #include <X11/extensions/xf86vmode.h>
+@@ -1148,12 +1147,6 @@ glXChooseVisual(Display * dpy, int screen, int *attribList)
+       }
+    }
+ 
+-#ifdef GLX_USE_APPLEGL
+-   if(visualList && debug_get_bool_option("LIBGL_DUMP_VISUALID", false)) {
+-      printf("visualid 0x%lx\n", visualList[0].visualid);
+-   }
+-#endif
+-
+    return visualList;
+ }
+ 

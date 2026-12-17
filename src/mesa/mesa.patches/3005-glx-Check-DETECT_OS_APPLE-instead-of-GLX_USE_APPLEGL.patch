@@ -1,0 +1,47 @@
+From 31489925cb7e6c31d6b78a736a81f5896037bd6c Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Wed, 16 Dec 2026 23:53:23 -0800
+Subject: [PATCH] glx: Check DETECT_OS_APPLE instead of GLX_USE_APPLEGL for
+ DRI3
+
+The LIBGL_ALWAYS_SOFTWARE and DRI3 multibuffer checks in
+__glXInitialize() are skipped on macOS because macOS has no DRI3, not
+because the AppleGL backend is compiled in. Guard them with
+DETECT_OS_APPLE instead of GLX_USE_APPLEGL.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/glxext.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/glx/glxext.c b/src/glx/glxext.c
+index 71e602982b4..cb3ac3e6a5a 100644
+--- a/src/glx/glxext.c
++++ b/src/glx/glxext.c
+@@ -27,6 +27,7 @@
+ #endif
+ #include "glxextensions.h"
+ 
++#include "util/detect_os.h"
+ #include "util/u_debug.h"
+ 
+ #if defined(GLX_DIRECT_RENDERING)
+@@ -994,7 +995,7 @@ __glXInitialize(Display * dpy)
+ 
+ #if defined(GLX_DIRECT_RENDERING)
+    Bool glx_direct = !debug_get_bool_option("LIBGL_ALWAYS_INDIRECT", false);
+-#if !defined(GLX_USE_APPLEGL)
++#if !DETECT_OS_APPLE
+    Bool glx_accel = !debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false);
+ #endif
+ #if defined(GLX_USE_DRM)
+@@ -1036,7 +1037,7 @@ __glXInitialize(Display * dpy)
+    if (glx_direct)
+       glx_driver |= GLX_DRIVER_SW;
+ 
+-#if !defined(GLX_USE_APPLEGL)
++#if !DETECT_OS_APPLE
+    if (!dpyPriv->has_multibuffer && glx_accel && !debug_get_bool_option("LIBGL_KOPPER_DRI2", false)) {
+       if (glx_driver & GLX_DRIVER_ZINK_YES) {
+          /* only print error if zink was explicitly requested */

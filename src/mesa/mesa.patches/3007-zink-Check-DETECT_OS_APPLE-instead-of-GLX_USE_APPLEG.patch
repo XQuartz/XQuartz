@@ -1,0 +1,54 @@
+From dd86acc9617e5f8ddff89b50a804009e1b3749fd Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Wed, 16 Dec 2026 19:27:00 -0800
+Subject: [PATCH] zink: Check DETECT_OS_APPLE instead of GLX_USE_APPLEGL in
+ kopper
+
+GLX_USE_APPLEGL only indicates that the AppleGL backend is compiled in,
+not that the target platform is macOS. Kopper has no XCB surface or DRI3
+pixmap buffer on macOS regardless of whether AppleGL is enabled, so
+guard those paths with DETECT_OS_APPLE instead.
+
+Fixes: 899fcaf23744 ("zink: Avoid issues when kopper tries using XCB WSI on Apple.")
+Fixes: 191d7c6cb617 ("kopper: Add '#if' guard around `loader_dri3_get_pixmap_buffer` to stop missing symbol on MacOS.")
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/gallium/drivers/zink/zink_kopper.c | 2 +-
+ src/gallium/frontends/dri/kopper.c     | 3 ++-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/zink/zink_kopper.c b/src/gallium/drivers/zink/zink_kopper.c
+index 6920ed7f237..ef8866e0564 100644
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -96,7 +96,7 @@ kopper_CreateSurface(struct zink_screen *screen, struct kopper_displaytarget *cd
+    switch (type) {
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+    case VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR: {
+-#ifdef GLX_USE_APPLEGL
++#if DETECT_OS_APPLE
+       error = VK_INCOMPLETE;
+ #else
+       VkXcbSurfaceCreateInfoKHR *xcb = (VkXcbSurfaceCreateInfoKHR *)&cdt->info.bos;
+diff --git a/src/gallium/frontends/dri/kopper.c b/src/gallium/frontends/dri/kopper.c
+index 6c38a50683f..9275053fc2c 100644
+--- a/src/gallium/frontends/dri/kopper.c
++++ b/src/gallium/frontends/dri/kopper.c
+@@ -27,6 +27,7 @@
+ #include "util/u_memory.h"
+ #include "util/u_inlines.h"
+ #include "util/box.h"
++#include "util/detect_os.h"
+ #include "util/log.h"
+ #include "pipe/p_context.h"
+ #include "pipe-loader/pipe_loader.h"
+@@ -128,7 +129,7 @@ static struct pipe_resource *
+ kopper_get_pixmap_buffer(struct dri_drawable *drawable,
+                          enum pipe_format pf)
+ {
+-#ifdef GLX_USE_APPLEGL
++#if DETECT_OS_APPLE
+    return drawable->image ? drawable->image->texture : NULL;
+ #else
+    xcb_drawable_t                       pixmap;

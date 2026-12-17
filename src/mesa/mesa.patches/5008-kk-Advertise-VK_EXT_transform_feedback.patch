@@ -1,0 +1,73 @@
+From 8edeba393d1f103cb4c2451c67708d035f8f7676 Mon Sep 17 00:00:00 2001
+From: Willie Abrams <willie@pobox.com>
+Date: Thu, 1 Oct 2026 14:07:20 -0500
+Subject: [PATCH] kk: Advertise VK_EXT_transform_feedback
+
+Enable transformFeedback and geometryStreams. Also set
+transformFeedbackStreamsLinesTriangles: poly handles a multistream GS
+that outputs lines or triangles.
+
+Assisted-by: LLM
+---
+ docs/features.txt                           | 2 +-
+ docs/relnotes/new_features.txt              | 1 +
+ src/kosmickrisp/vulkan/kk_physical_device.c | 9 +++++++--
+ 3 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/docs/features.txt b/docs/features.txt
+index 8b39f0906da..9c6f06e080c 100644
+--- a/docs/features.txt
++++ b/docs/features.txt
+@@ -713,7 +713,7 @@ Khronos extensions that are not part of any Vulkan version:
+   VK_EXT_surface_maintenance1                           DONE (anv, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_EXT_swapchain_colorspace                           DONE (anv, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_EXT_swapchain_maintenance1                         DONE (anv, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+-  VK_EXT_transform_feedback                             DONE (anv, hasvk, hk, lvp, nvk, pvr, radv, tu, vn)
++  VK_EXT_transform_feedback                             DONE (anv, hasvk, hk, kk, lvp, nvk, pvr, radv, tu, vn)
+   VK_EXT_vertex_address_binding_unrestricted            DONE (radv)
+   VK_EXT_vertex_attribute_divisor                       DONE (anv, dzn, hasvk, hk, kk, lvp, nvk, panvk, pvr, radv, tu, v3dv, vn)
+   VK_EXT_vertex_attribute_robustness                    DONE (kk, panvk, vn)
+diff --git a/docs/relnotes/new_features.txt b/docs/relnotes/new_features.txt
+index 73f9c55c849..c29ef0fb0da 100644
+--- a/docs/relnotes/new_features.txt
++++ b/docs/relnotes/new_features.txt
+@@ -61,3 +61,4 @@ VK_EXT_external_semaphore_drm_syncobj on ANV
+ VK_EXT_external_semaphore_drm_syncobj on hasvk
+ VK_EXT_external_semaphore_drm_syncobj on panvk
+ VK_EXT_device_address_binding_report on pvr
++VK_EXT_transform_feedback on kk
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index a6e4a1ca726..0427c73464a 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -205,6 +205,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+ #ifdef KK_USE_WSI_PLATFORM
+       .EXT_swapchain_maintenance1 = true,
+ #endif
++      .EXT_transform_feedback = true,
+       .EXT_vertex_attribute_robustness = true,
+ 
+       .GOOGLE_decorate_string = true,
+@@ -513,6 +514,10 @@ kk_get_device_features(
+       .shaderSharedFloat32AtomicAdd =
+          info->msl_version >= MTL_LANGUAGE_VERSION_4_1,
+ 
++      /* VK_EXT_transform_feedback */
++      .transformFeedback = true,
++      .geometryStreams = true,
++
+       /* VK_EXT_vertex_attribute_robustness */
+       .vertexAttributeRobustness = true,
+ 
+@@ -887,9 +892,9 @@ kk_get_device_properties(
+       .maxTransformFeedbackBufferSize = UINT32_MAX,
+       .maxTransformFeedbackStreamDataSize = 2048,
+       .maxTransformFeedbackBufferDataSize = 512,
+-      .maxTransformFeedbackBufferDataStride = 2048,
++      .maxTransformFeedbackBufferDataStride = 512,
+       .transformFeedbackQueries = true,
+-      .transformFeedbackStreamsLinesTriangles = false,
++      .transformFeedbackStreamsLinesTriangles = true,
+       .transformFeedbackRasterizationStreamSelect = true,
+       .transformFeedbackDraw = true,
+ 

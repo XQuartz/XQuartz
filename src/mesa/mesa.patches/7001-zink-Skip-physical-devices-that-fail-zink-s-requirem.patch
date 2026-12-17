@@ -1,0 +1,129 @@
+From 4678adb2442d850de223b9d13f1d74591514fdfa Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Tue, 7 Jul 2026 16:22:38 -0700
+Subject: [PATCH] zink: Skip physical devices that fail zink's requirements
+
+Zink cannot create a screen on a device that lacks nullDescriptor or
+timeline semaphores. MoltenVK lacks nullDescriptor, so a loader that
+listed it first made zink unusable.
+
+When no DRM node pins the device and the loader lists several devices,
+choose_pdev() now takes the first device that meets these requirements.
+With one device, it keeps that device.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/gallium/drivers/zink/zink_screen.c | 86 ++++++++++++++++++++++++--
+ 1 file changed, 81 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 4d981d383a0..97cc1da8d84 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -1793,6 +1793,57 @@ zink_picks_device(int dev_major, uint64_t adapter_luid)
+    return (dev_major > 0 && dev_major < 255) || adapter_luid;
+ }
+ 
++/* Check the device requirements that zink_internal_create_screen() enforces. Skip devices that fail them when no DRM
++ * node pins the device. MoltenVK, for example, lacks nullDescriptor.
++ */
++static bool
++zink_pdev_meets_requirements(const struct zink_screen *screen, VkPhysicalDevice pdev)
++{
++   VkPhysicalDeviceProperties props;
++   VKSCR(GetPhysicalDeviceProperties)(pdev, &props);
++
++   uint32_t extension_count = 0;
++   if (VKSCR(EnumerateDeviceExtensionProperties)(pdev, NULL, &extension_count, NULL) != VK_SUCCESS)
++      return false;
++
++   VkExtensionProperties *extensions = malloc(sizeof(VkExtensionProperties) * extension_count);
++   if (!extensions)
++      return false;
++
++   bool have_robustness2 = false;
++   bool have_timeline_ext = false;
++   if (VKSCR(EnumerateDeviceExtensionProperties)(pdev, NULL, &extension_count, extensions) == VK_SUCCESS) {
++      for (uint32_t i = 0; i < extension_count; i++) {
++         if (!strcmp(extensions[i].extensionName, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) ||
++             !strcmp(extensions[i].extensionName, VK_KHR_ROBUSTNESS_2_EXTENSION_NAME))
++            have_robustness2 = true;
++         else if (!strcmp(extensions[i].extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))
++            have_timeline_ext = true;
++      }
++   }
++   free(extensions);
++
++   /* The timeline semaphore features are core in Vulkan 1.2. */
++   const bool core_timeline = props.apiVersion >= VK_API_VERSION_1_2;
++   if (!have_robustness2 || !(have_timeline_ext || core_timeline))
++      return false;
++
++   VkPhysicalDeviceRobustness2FeaturesEXT rb2_feats = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
++   };
++   VkPhysicalDeviceTimelineSemaphoreFeatures timeline_feats = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
++      .pNext = &rb2_feats,
++   };
++   VkPhysicalDeviceFeatures2 feats = {
++      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
++      .pNext = &timeline_feats,
++   };
++   VKSCR(GetPhysicalDeviceFeatures2)(pdev, &feats);
++
++   return rb2_feats.nullDescriptor && (have_timeline_ext || timeline_feats.timelineSemaphore);
++}
++
+ static int
+ zink_get_display_device(const struct zink_screen *screen, uint32_t pdev_count,
+                         const VkPhysicalDevice *pdevs, int64_t dev_major,
+@@ -1914,17 +1965,42 @@ choose_pdev(struct zink_screen *screen, int64_t dev_major, int64_t dev_minor, ui
+          return;
+ 
+    } else {
+-      VkPhysicalDevice pdev;
+-      unsigned pdev_count = 1;
+-      VkResult result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, &pdev);
+-      if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
++      /* No specific device requested: normally the ICD's MESA_device_select layer (if present)
++       * has already sorted physical devices so the best one is first. That layer isn't always
++       * installed though (e.g. on macOS), in which case physical devices come back in whatever
++       * order the loader happens to report them, which may not be one zink can actually use.
++       * Fall back to picking the first device that meets zink's hard requirements ourselves.
++       */
++      uint32_t pdev_count;
++      VkPhysicalDevice *pdevs;
++      VkResult result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, NULL);
++      if (result != VK_SUCCESS) {
+          if (!screen->driver_name_is_inferred)
+             mesa_loge("ZINK: vkEnumeratePhysicalDevices failed (%s)", vk_Result_to_str(result));
+          return;
+       }
+       if (!pdev_count)
+          return;
+-      screen->pdev = pdev;
++
++      pdevs = malloc(sizeof(*pdevs) * pdev_count);
++      if (!pdevs) {
++         if (!screen->driver_name_is_inferred)
++            mesa_loge("ZINK: failed to allocate pdevs!");
++         return;
++      }
++      result = VKSCR(EnumeratePhysicalDevices)(screen->instance, &pdev_count, pdevs);
++      assert(result == VK_SUCCESS);
++      assert(pdev_count > 0);
++
++      screen->pdev = pdevs[0];
++      /* With one device there is nothing to choose. */
++      for (uint32_t i = 0; pdev_count > 1 && i < pdev_count; i++) {
++         if (zink_pdev_meets_requirements(screen, pdevs[i])) {
++            screen->pdev = pdevs[i];
++            break;
++         }
++      }
++      free(pdevs);
+    }
+    VKSCR(GetPhysicalDeviceProperties)(screen->pdev, &screen->info.props);
+ 

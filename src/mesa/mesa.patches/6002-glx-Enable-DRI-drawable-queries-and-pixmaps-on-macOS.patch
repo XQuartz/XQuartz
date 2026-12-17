@@ -1,0 +1,187 @@
+From c689a2e5599c22ead94d504bd6c0bce0d4ce7f3f Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Wed, 16 Dec 2026 23:53:56 -0800
+Subject: [PATCH] glx: Enable DRI drawable queries and pixmaps on macOS
+
+The protocol drawable paths in glx_pbuffer.c serve every backend using
+glx_protocol_drawable_vtable, including drisw and zink on macOS; AppleGL
+uses its own drawable vtable and never reaches this code.
+
+Previously, __glXQueryDrawable called dri3_get_buffer_age and
+kopper_get_buffer_age directly, preventing removal of the
+!GLX_USE_APPLEGL guards because dri3_glx.c is not built on macOS. Add a
+getBufferAge hook to __GLXDRIscreen populated by dri3 and kopper, guard
+the getSwapInterval call for screens without one, and remove the
+!GLX_USE_APPLEGL guards from __glXQueryDrawable and
+__glXCreateGLXPixmap.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/dri3_glx.c    |  5 ++---
+ src/glx/drisw_glx.c   |  5 ++---
+ src/glx/glx_pbuffer.c | 32 +++++++++++---------------------
+ src/glx/glxclient.h   |  1 +
+ 4 files changed, 16 insertions(+), 27 deletions(-)
+
+diff --git a/src/glx/dri3_glx.c b/src/glx/dri3_glx.c
+index 2b685ae71de..c3d55bd6d26 100644
+--- a/src/glx/dri3_glx.c
++++ b/src/glx/dri3_glx.c
+@@ -371,9 +371,7 @@ dri3_swap_buffers(__GLXDRIdrawable *pdraw, int64_t target_msc, int64_t divisor,
+                                        flags, NULL, 0, false);
+ }
+ 
+-int
+-dri3_get_buffer_age(__GLXDRIdrawable *pdraw);
+-int
++static int
+ dri3_get_buffer_age(__GLXDRIdrawable *pdraw)
+ {
+    struct dri3_drawable *priv = (struct dri3_drawable *)pdraw;
+@@ -540,6 +538,7 @@ dri3_create_screen(int screen, struct glx_display * priv, bool driver_name_is_in
+    psp->waitForMSC = dri3_wait_for_msc;
+    psp->waitForSBC = dri3_wait_for_sbc;
+    psp->setSwapInterval = dri3_set_swap_interval;
++   psp->getBufferAge = dri3_get_buffer_age;
+    psp->getSwapInterval = dri3_get_swap_interval;
+    psp->maxSwapInterval = INT_MAX;
+ 
+diff --git a/src/glx/drisw_glx.c b/src/glx/drisw_glx.c
+index 4b98cc51b37..6d6a02838ad 100644
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -495,9 +495,7 @@ drisw_wait_x(struct glx_context *context)
+    XSync(context->currentDpy, False);
+ }
+ 
+-int
+-kopper_get_buffer_age(__GLXDRIdrawable *pdraw);
+-int
++static int
+ kopper_get_buffer_age(__GLXDRIdrawable *pdraw)
+ {
+    return kopperQueryBufferAge(pdraw->dri_drawable);
+@@ -735,6 +733,7 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+       free((char *)vendor);
+       psp->setSwapInterval = driswKopperSetSwapInterval;
+       psp->getSwapInterval = kopperGetSwapInterval;
++      psp->getBufferAge = kopper_get_buffer_age;
+       psp->maxSwapInterval = 1;
+       psp->getDrawableMSC = kopperGetDrawableMSC;
+       psp->waitForMSC = kopperWaitForMSC;
+diff --git a/src/glx/glx_pbuffer.c b/src/glx/glx_pbuffer.c
+index 556a3385318..3a46094adb7 100644
+--- a/src/glx/glx_pbuffer.c
++++ b/src/glx/glx_pbuffer.c
+@@ -219,14 +219,6 @@ DestroyDRIDrawable(Display *dpy, GLXDrawable drawable)
+ #endif
+ }
+ 
+-/* TODO: delete these after more refactoring */
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) && !defined(GLX_USE_WINDOWSGL)
+-int
+-dri3_get_buffer_age(__GLXDRIdrawable *pdraw);
+-int
+-kopper_get_buffer_age(__GLXDRIdrawable *pdraw);
+-#endif
+-
+ /**
+  * Get a drawable's attribute.
+  *
+@@ -251,8 +243,8 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
+    unsigned int num_attributes;
+    int found = 0;
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
+-   __GLXDRIdrawable *pdraw;
++#if defined(GLX_DIRECT_RENDERING)
++   __GLXDRIdrawable *pdraw = NULL;
+ #endif
+ 
+    if (dpy == NULL)
+@@ -279,7 +271,7 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
+    if (!opcode)
+       return 0;
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) && !defined(GLX_USE_WINDOWSGL)
++#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
+    pdraw = GetGLXDRIDrawable(dpy, drawable);
+ 
+    if (attribute == GLX_BACK_BUFFER_AGE_EXT) {
+@@ -303,15 +295,13 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
+ 
+       psc = pdraw->psc;
+ 
+-      if (psc->display->driver == GLX_DRIVER_DRI3)
+-         *value = dri3_get_buffer_age(pdraw);
+-      else if (psc->display->driver == GLX_DRIVER_ZINK_YES)
+-         *value = kopper_get_buffer_age(pdraw);
++      if (psc->driScreen.getBufferAge)
++         *value = psc->driScreen.getBufferAge(pdraw);
+ 
+       return 1;
+    }
+ 
+-   if (pdraw) {
++   if (pdraw && pdraw->psc->driScreen.getSwapInterval) {
+       if (attribute == GLX_SWAP_INTERVAL_EXT) {
+          *value = abs(pdraw->psc->driScreen.getSwapInterval(pdraw));
+          return 1;
+@@ -325,7 +315,7 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
+    }
+ #endif
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) && !defined(GLX_USE_WINDOWSGL)
++#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
+    /* The server has no GLX drawable to query: the size comes from the X
+     * drawable, and nothing else is available.
+     */
+@@ -381,7 +371,7 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
+             }
+          }
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
++#if defined(GLX_DIRECT_RENDERING)
+          if (pdraw != NULL) {
+             if (!pdraw->textureTarget)
+                pdraw->textureTarget =
+@@ -399,7 +389,7 @@ __glXQueryDrawable(Display * dpy, GLXDrawable drawable,
+    UnlockDisplay(dpy);
+    SyncHandle();
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
++#if defined(GLX_DIRECT_RENDERING)
+    if (pdraw && attribute == GLX_FBCONFIG_ID && !found) {
+       /* If we failed to lookup the GLX_FBCONFIG_ID, it may be because the drawable is
+        * a bare Window, so try differently by first figure out its visual, then GLX
+@@ -906,7 +896,7 @@ __glXCreateGLXPixmap(Display * dpy, XVisualInfo * vis, Pixmap pixmap)
+    GLXPixmap xid;
+    CARD8 opcode;
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
++#if defined(GLX_DIRECT_RENDERING)
+    struct glx_display *const priv = __glXInitialize(dpy);
+ 
+    if (priv == NULL)
+@@ -939,7 +929,7 @@ __glXCreateGLXPixmap(Display * dpy, XVisualInfo * vis, Pixmap pixmap)
+       return None;
+    }
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
++#if defined(GLX_DIRECT_RENDERING)
+    do {
+       /* FIXME: Maybe delay struct dri_drawable creation until the drawable
+        * is actually bound to a context... */
+diff --git a/src/glx/glxclient.h b/src/glx/glxclient.h
+index 3ffed6e17d7..c307e93d758 100644
+--- a/src/glx/glxclient.h
++++ b/src/glx/glxclient.h
+@@ -114,6 +114,7 @@ struct __GLXDRIscreenRec {
+ 		     int64_t *msc, int64_t *sbc);
+    int (*setSwapInterval)(__GLXDRIdrawable *pdraw, int interval);
+    int (*getSwapInterval)(__GLXDRIdrawable *pdraw);
++   int (*getBufferAge)(__GLXDRIdrawable *pdraw);
+    void (*bindTexImage)(__GLXDRIdrawable *pdraw, int buffer, const int *attribs);
+ 
+    int maxSwapInterval;

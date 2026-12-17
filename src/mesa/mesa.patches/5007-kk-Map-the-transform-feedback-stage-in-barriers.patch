@@ -1,0 +1,30 @@
+From 8a61c8bc73a87b02c30209937b092db958801b8d Mon Sep 17 00:00:00 2001
+From: Willie Abrams <willie@pobox.com>
+Date: Wed, 2 Dec 2026 11:54:19 -0600
+Subject: [PATCH] kk: Map the transform feedback stage in barriers
+
+Without a case, VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT hit the
+assert and, in a release build, mapped to no Metal stages, so a barrier
+from transform feedback writes to a later read (a counter for
+vkCmdDrawIndirectByteCount2EXT, or a resumed capture) waited for nothing.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/bridge/vk_to_mtl_map.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/kosmickrisp/bridge/vk_to_mtl_map.c b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+index e63c1a08f4c..a7eb99af8e0 100644
+--- a/src/kosmickrisp/bridge/vk_to_mtl_map.c
++++ b/src/kosmickrisp/bridge/vk_to_mtl_map.c
+@@ -373,6 +373,10 @@ vk_pipeline_stages_to_mtl_stages(VkPipelineStageFlagBits2 stages, bool is_src,
+          result |= MTL_STAGE_DISPATCH;
+       } else if (stage == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) {
+          result |= MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX;
++      } else if (stage == VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT) {
++         /* Capture runs in the geometry emulation's dispatches, and the
++          * counters are read by them and by vertex fetch. */
++         result |= MTL_STAGE_DISPATCH | MTL_STAGE_VERTEX;
+       } else if (stage == VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT) {
+          result |= MTL_STAGE_DISPATCH;
+       } else if (stage == VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT) {
