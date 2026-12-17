@@ -1,0 +1,77 @@
+From 4895d72d8d8084c911e8ac49c703eeb4eca136f3 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Wed, 16 Dec 2026 19:14:31 -0800
+Subject: [PATCH] zink: Rank the capable physical devices when auto-selecting
+
+When no DRM node pins the device, choose_pdev() chooses among the
+devices that meet zink's requirements. It now prefers hardware over
+software devices, in the order discrete, integrated, virtual, other,
+and CPU. It then prefers the higher Vulkan version. If devices rank
+equally, it keeps the first one.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/gallium/drivers/zink/zink_screen.c | 40 ++++++++++++++++++++++++--
+ 1 file changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 97cc1da8d84..950af6a8a69 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -1844,6 +1844,34 @@ zink_pdev_meets_requirements(const struct zink_screen *screen, VkPhysicalDevice
+    return rb2_feats.nullDescriptor && (have_timeline_ext || timeline_feats.timelineSemaphore);
+ }
+ 
++/* Rank hardware devices above software ones. Rank a higher Vulkan version above a lower one. */
++static uint64_t
++zink_pdev_rank(const struct zink_screen *screen, VkPhysicalDevice pdev)
++{
++   VkPhysicalDeviceProperties props;
++   VKSCR(GetPhysicalDeviceProperties)(pdev, &props);
++
++   unsigned type_rank;
++   switch (props.deviceType) {
++   case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
++      type_rank = 4;
++      break;
++   case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
++      type_rank = 3;
++      break;
++   case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
++      type_rank = 2;
++      break;
++   case VK_PHYSICAL_DEVICE_TYPE_CPU:
++      type_rank = 0;
++      break;
++   default:
++      type_rank = 1;
++      break;
++   }
++   return ((uint64_t)type_rank << 32) | props.apiVersion;
++}
++
+ static int
+ zink_get_display_device(const struct zink_screen *screen, uint32_t pdev_count,
+                         const VkPhysicalDevice *pdevs, int64_t dev_major,
+@@ -1993,11 +2021,17 @@ choose_pdev(struct zink_screen *screen, int64_t dev_major, int64_t dev_minor, ui
+       assert(pdev_count > 0);
+ 
+       screen->pdev = pdevs[0];
+-      /* With one device there is nothing to choose. */
++      /* With one device there is nothing to choose. Among equal devices, keep the first. */
++      uint64_t best_rank = 0;
++      bool found = false;
+       for (uint32_t i = 0; pdev_count > 1 && i < pdev_count; i++) {
+-         if (zink_pdev_meets_requirements(screen, pdevs[i])) {
++         if (!zink_pdev_meets_requirements(screen, pdevs[i]))
++            continue;
++         uint64_t rank = zink_pdev_rank(screen, pdevs[i]);
++         if (!found || rank > best_rank) {
+             screen->pdev = pdevs[i];
+-            break;
++            best_rank = rank;
++            found = true;
+          }
+       }
+       free(pdevs);
