@@ -1,0 +1,11 @@
+-Dc_std=c11 \
+-Dplatforms=macos \
+-Dgallium-drivers= \
+-Dopengl=false \
+-Dglx=disabled \
+-Degl=disabled \
+-Dgbm=disabled \
+-Dzstd=disabled \
+-Dllvm=enabled \
+-Dshared-llvm=disabled \
+-Dvulkan-drivers=kosmickrisp

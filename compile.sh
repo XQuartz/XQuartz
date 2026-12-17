@@ -120,6 +120,8 @@ else
     export MACOSX_DEPLOYMENT_TARGET=10.13
 fi
 
+DEFAULT_MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}"
+
 if [ -n "${SANITIZER_CONFIGS}" ] ; then
     SANITIZER_LIB_DIR_SRC=$(echo $(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/*/lib/darwin | awk '{print $2}')
     if [[ -z "${SANITIZER_LIB_DIR_SRC}" ]] ; then
@@ -244,6 +246,13 @@ setup_environment() {
     shift
     local archs=${@}
     local cpp_arch_flags
+
+    # KosmicKrisp uses Metal 4 unconditionally, which needs macOS 26.
+    if [ "${config}" == "KOSMICKRISP" ] ; then
+        export MACOSX_DEPLOYMENT_TARGET=26.0
+    else
+        export MACOSX_DEPLOYMENT_TARGET="${DEFAULT_MACOSX_DEPLOYMENT_TARGET}"
+    fi
     local arch_flags="-target fat-apple-macos${MACOSX_DEPLOYMENT_TARGET}"
     local sdkdir
 
@@ -451,6 +460,8 @@ do_lipo() {
         if /usr/bin/file "${file}" | egrep -q "(Mach-O|ar archive)" ; then
             unset input_files
             for set in ${sets} ; do
+                # Only some sets install a file such as the arm64-only KosmicKrisp ICD.
+                [ -e "${DESTDIR}.lipo.${set}/${file}" ] || continue
                 input_files="${input_files} ${DESTDIR}.lipo.${set}/${file}"
             done
             sudo lipo -create -output "${file}" ${input_files} || die "lipo failed to create ${file}"
@@ -461,15 +472,24 @@ do_lipo() {
 do_meson_build() {
     local project_dir="${BASE_DIR}/${1}"
     local config=${2}
+    # An optional variant builds the same project again with its own options and build directories.
+    local variant=${3}
     local variable="ARCHS_${config}"
     local archs=${!variable}
 
     local patches_dir="${project_dir}.patches"
+    local confopt_base="${project_dir}${variant:+.${variant}}"
     local meson_cross_dir="${BASE_DIR}/meson_support/meson/cross"
 
     cd "${project_dir}" || die "Could not change directory to ${project_dir}"
 
     export PATH="${PREFIX}/bin:${BUILD_TOOLS_PREFIX_STD}/bin:${BUILD_TOOLS_PREFIX_VULKAN}/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+    # The KosmicKrisp shader compilers link SPIRV-Tools and SPIRV-LLVM-Translator from the Vulkan prefix.
+    local saved_pkg_config_path="${PKG_CONFIG_PATH}"
+    if [ "${config}" == "KOSMICKRISP" ] ; then
+        export PKG_CONFIG_PATH="${PKG_CONFIG_PATH}:${BUILD_TOOLS_PREFIX_VULKAN}/lib/pkgconfig"
+    fi
 
     PROJECT=$(basename $(pwd))
 
@@ -484,9 +504,10 @@ do_meson_build() {
     # https://github.com/mesonbuild/meson/issues/8206
     for arch in ${archs} ; do
         setup_environment ${config} ${arch} || die "Failed to setup environment"
-        meson build.${arch} -Dprefix=${PREFIX} -Dbuild.pkg_config_path="${PKG_CONFIG_PATH}" $(eval echo $(cat "$(find_confopt_file "${project_dir}" ${arch})")) --cross-file ${meson_cross_dir}/${arch}-darwin-xquartz || die "Could not configure in $(pwd)"
-        ninja --verbose -C build.${arch} || die "Failed to compile in $(pwd)"
-        sudo DESTDIR="${DESTDIR}.lipo.${arch}" ninja --verbose -C build.${arch} install || die "Failed to install in $(pwd)"
+        local build_dir="build${variant:+.${variant}}.${arch}"
+        meson ${build_dir} -Dprefix=${PREFIX} -Dbuild.pkg_config_path="${PKG_CONFIG_PATH}" $(eval echo $(cat "$(find_confopt_file "${confopt_base}" ${arch})")) --cross-file ${meson_cross_dir}/${arch}-darwin-xquartz || die "Could not configure in $(pwd)"
+        ninja --verbose -C ${build_dir} || die "Failed to compile in $(pwd)"
+        sudo DESTDIR="${DESTDIR}.lipo.${arch}" ninja --verbose -C ${build_dir} install || die "Failed to install in $(pwd)"
 
 
         # adjust LC_RPATHs
@@ -522,6 +543,7 @@ do_meson_build() {
     sudo rm -rf "${DESTDIR}".lipo.*
 
     export PATH="${PREFIX}/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    export PKG_CONFIG_PATH="${saved_pkg_config_path}"
 }
 
 do_cmake_build() {
@@ -1175,6 +1197,10 @@ do_cmake_build src/vulkan/SPIRV-Tools KOSMICKRISP
 do_cmake_build src/vulkan/SPIRV-LLVM-Translator KOSMICKRISP
 
 do_meson_build src/mesa/mesa LIB
+
+# The KosmicKrisp Vulkan driver is a separate arm64-only build of Mesa, because it needs the macOS 26 deployment target.
+# Zink finds it through the ICD manifest in ${PREFIX}/share/vulkan/icd.d.
+do_meson_build src/mesa/mesa KOSMICKRISP kosmickrisp
 do_meson_build src/mesa/glu LIB
 do_cmake_build src/freeglut LIB
 
