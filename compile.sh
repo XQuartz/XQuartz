@@ -61,6 +61,8 @@ while true; do sudo -n true; sleep 60; kill -0 "$$" || exit; done 2>/dev/null &
 PREFIX=/opt/X11
 BUILD_TOOLS_PREFIX_STD="/opt/buildX11"
 BUILD_TOOLS_PREFIX_CMAKE="/opt/buildX11-cmake"
+# Vulkan headers and glslang.  This is separate from the MacPorts-managed ${BUILD_TOOLS_PREFIX_STD}.
+BUILD_TOOLS_PREFIX_VULKAN="/opt/buildX11-Vulkan"
 APPLICATION_PATH=/Applications/Utilities
 IDENTIFIER_PREFIX=org.xquartz
 
@@ -464,7 +466,7 @@ do_meson_build() {
 
     cd "${project_dir}" || die "Could not change directory to ${project_dir}"
 
-    export PATH="${PREFIX}/bin:${BUILD_TOOLS_PREFIX_STD}/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    export PATH="${PREFIX}/bin:${BUILD_TOOLS_PREFIX_STD}/bin:${BUILD_TOOLS_PREFIX_VULKAN}/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
     PROJECT=$(basename $(pwd))
 
@@ -1159,6 +1161,10 @@ do_meson_build src/wayland EXEC
 # only and are installed in their own prefix, which do_removals() drops from the package.
 do_cmake_build src/vulkan/Vulkan-Headers VULKAN
 do_cmake_build src/vulkan/Vulkan-Loader VULKAN
+
+# Mesa needs glslangValidator at build time for lavapipe (-Dvulkan-drivers=swrast).  Enable this when we add
+# lavapipe/swrast support.
+#do_cmake_build src/vulkan/glslang VULKAN
 
 do_meson_build src/mesa/mesa LIB
 do_meson_build src/mesa/glu LIB
