@@ -619,3 +619,9 @@
 [submodule "src/wayland-protocols"]
 	path = src/wayland-protocols
 	url = https://gitlab.freedesktop.org/wayland/wayland-protocols.git
+[submodule "src/vulkan/Vulkan-Headers"]
+	path = src/vulkan/Vulkan-Headers
+	url = https://github.com/KhronosGroup/Vulkan-Headers.git
+[submodule "src/vulkan/Vulkan-Loader"]
+	path = src/vulkan/Vulkan-Loader
+	url = https://github.com/KhronosGroup/Vulkan-Loader.git

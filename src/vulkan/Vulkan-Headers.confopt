@@ -1,0 +1,3 @@
+-DCMAKE_INSTALL_PREFIX="/opt/buildX11-Vulkan" \
+-DCMAKE_BUILD_TYPE=Release \
+-DBUILD_TESTS=OFF

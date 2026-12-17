@@ -135,6 +135,8 @@ ARCHS_EXEC="arm64 x86_64"
 ARCHS_LIB="${ARCHS_EXEC}"
 ARCHS_LIB_BINCOMPAT_2_7="x86_64"
 ARCHS_LLVM="${ARCHS_EXEC}"
+# zink and the Vulkan loader are not built for the i386 slice
+ARCHS_VULKAN="${ARCHS_EXEC}"
 
 if [ -d "${SDKROOT_i386}" -a -d "${XCODE_i386}" ] ; then
     ARCHS_LIB="${ARCHS_LIB} i386"
@@ -671,6 +673,9 @@ do_removals() {
     # I don't see a way to turn this off in mesa/glu
     sudo rm -f ${DESTDIR}${PREFIX}/lib/libGLU.a
 
+    # The Vulkan loader installs a vulkan.framework that nothing uses, and it is not signed with our identity
+    sudo rm -rf ${DESTDIR}${PREFIX}/loader
+
     # Don't ship llvm or any other build support
     sudo rm -rf ${DESTDIR}/opt/buildX11*
 }
@@ -1147,6 +1152,13 @@ do_autotools_build src/xorg/font/winitzki-cyrillic LIB
 do_autotools_build src/xorg/font/xfree86-type1 LIB
 
 do_meson_build src/wayland EXEC
+
+# The Vulkan loader that zink dlopen()s at runtime, installed in ${PREFIX}/lib.  Vulkan ICD manifests go in
+# ${PREFIX}/share/vulkan/icd.d.  Everything is signed with the same identity as the rest of ${PREFIX}, since the
+# hardened clients we ship (glxinfo, glxgears) require library validation to pass.  The headers are build support
+# only and are installed in their own prefix, which do_removals() drops from the package.
+do_cmake_build src/vulkan/Vulkan-Headers VULKAN
+do_cmake_build src/vulkan/Vulkan-Loader VULKAN
 
 do_meson_build src/mesa/mesa LIB
 do_meson_build src/mesa/glu LIB

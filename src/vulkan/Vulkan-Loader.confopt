@@ -1,0 +1,7 @@
+-DCMAKE_BUILD_TYPE=Release \
+-DCMAKE_PREFIX_PATH="/opt/buildX11-Vulkan" \
+-DVULKAN_HEADERS_INSTALL_DIR="/opt/buildX11-Vulkan" \
+-DBUILD_TESTS=OFF \
+-DFALLBACK_DATA_DIRS="/opt/X11/share:/usr/local/share:/usr/share" \
+-DFALLBACK_CONFIG_DIRS="/opt/X11/etc/xdg:/etc/xdg" \
+-DSYSCONFDIR="/opt/X11/etc"
