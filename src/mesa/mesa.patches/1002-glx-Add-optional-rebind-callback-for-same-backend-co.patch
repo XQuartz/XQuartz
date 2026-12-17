@@ -1,8 +1,8 @@
-From a4db6eedf773f6a343cc43e08bcda116160924f6 Mon Sep 17 00:00:00 2001
+From 84ef8331d2c8b5016be25f4c67f2d5648c0d5bbf Mon Sep 17 00:00:00 2001
 From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
 Date: Tue, 15 Dec 2026 16:05:31 -0800
-Subject: [PATCH 5002/5009] glx: Add optional rebind callback for same-backend
- context switches
+Subject: [PATCH] glx: Add optional rebind callback for same-backend context
+ switches
 
 Since cf9debb6397a, MakeContextCurrent() always unbinds the old context
 before binding the new one. Because unbind() does not see the incoming
@@ -105,6 +105,3 @@ index 91c5664c324..5777a5a641f 100644
     if (oldGC != &dummyContext) {
        oldGC->vtable->unbind(oldGC);
        oldGC->currentDpy = NULL;
--- 
-2.54.0 (Apple Git-156)
-

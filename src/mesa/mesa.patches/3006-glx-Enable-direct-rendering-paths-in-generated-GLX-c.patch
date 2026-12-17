@@ -1,0 +1,49 @@
+From be48ba08a75d13d9f0af55a22fd0454eb46d21d8 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Wed, 16 Dec 2026 23:54:24 -0800
+Subject: [PATCH] glx: Enable direct-rendering paths in generated GLX code on
+ macOS
+
+The !defined(GLX_USE_APPLEGL) guards in glX_proto_send.py and
+g_glxglvnddispatchfuncs.c disabled direct dispatch in generated protocol
+stubs and forced GLVND's dispatch_GetDriverConfig() to return NULL on
+macOS.
+
+Gate both paths on GLX_DIRECT_RENDERING alone so drisw and zink contexts
+on macOS use direct dispatch and glXGetDriverConfig() (which is built in
+dri_common.c). AppleGL contexts are also direct and install a dispatch
+table, so they safely take the direct path as well.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/g_glxglvnddispatchfuncs.c          | 2 +-
+ src/mesa/glapi/glapi/gen/glX_proto_send.py | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/glx/g_glxglvnddispatchfuncs.c b/src/glx/g_glxglvnddispatchfuncs.c
+index a5d6f7d3360..2372d14fb4c 100644
+--- a/src/glx/g_glxglvnddispatchfuncs.c
++++ b/src/glx/g_glxglvnddispatchfuncs.c
+@@ -409,7 +409,7 @@ static Display *dispatch_GetCurrentDisplayEXT(void)
+ 
+ static const char *dispatch_GetDriverConfig(const char *driverName)
+ {
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
++#if defined(GLX_DIRECT_RENDERING)
+     /*
+      * The options are constant for a given driverName, so we do not need
+      * a context (and apps expect to be able to call this without one).
+diff --git a/src/mesa/glapi/glapi/gen/glX_proto_send.py b/src/mesa/glapi/glapi/gen/glX_proto_send.py
+index d63f7248007..6660dc63823 100644
+--- a/src/mesa/glapi/glapi/gen/glX_proto_send.py
++++ b/src/mesa/glapi/glapi/gen/glX_proto_send.py
+@@ -389,7 +389,7 @@ const GLuint __glXDefaultPixelStore[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+                 print('#define %s %d' % (func.opcode_vendor_name(name), func.glx_vendorpriv))
+                 print('%s gl%s(%s)' % (func.return_type, func_name, func.get_parameter_string()))
+                 print('{')
+-                print('#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)')
++                print('#if defined(GLX_DIRECT_RENDERING)')
+                 print('    if (((struct glx_context *)__glXGetCurrentContext())->isDirect) {')
+                 print('        const _glapi_proc *const disp_table = (_glapi_proc *)GET_DISPATCH();')
+                 print('        PFNGL%sPROC p =' % (name.upper()))

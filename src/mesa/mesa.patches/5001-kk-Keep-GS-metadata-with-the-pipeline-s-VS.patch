@@ -1,0 +1,169 @@
+From 89eb3837d54d92ba4bbd18e283badce1d687d826 Mon Sep 17 00:00:00 2001
+From: Willie Abrams <willie@pobox.com>
+Date: Thu, 1 Oct 2026 14:05:23 -0500
+Subject: [PATCH] kk: Keep GS metadata with the pipeline's VS
+
+Use the GS info saved in the vertex shader rather than looking up the
+bound geometry shader. That also lets draws find the info for a GS the
+driver adds for transform feedback.
+
+Assisted-by: LLM
+---
+ src/kosmickrisp/vulkan/kk_cmd_draw.c | 44 ++++++++++++++++++----------
+ src/kosmickrisp/vulkan/kk_shader.c   |  1 +
+ src/kosmickrisp/vulkan/kk_shader.h   |  4 +++
+ 3 files changed, 33 insertions(+), 16 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 011ce25c471..6b2b4c93a7b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -877,13 +877,26 @@ kk_calculate_vbo_clamp(uint64_t vbuf, uint64_t sink, enum pipe_format format,
+    }
+ }
+ 
++/* The VS keeps the pipeline's GS info. Return NULL if the pipeline has no
++ * GS. */
++static const struct poly_gs_info *
++kk_gs_info(struct kk_cmd_buffer *cmd)
++{
++   struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   if (vs && (vs->info.vs.additional_stages_bits &
++              BITFIELD_BIT(MESA_SHADER_GEOMETRY)))
++      return &vs->info.vs.gs;
++
++   return NULL;
++}
++
+ /* The GS output primitive if one is bound, otherwise the input topology */
+ static enum mesa_prim
+ kk_rast_prim(struct kk_cmd_buffer *cmd)
+ {
+-   struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
++   const struct poly_gs_info *gs = kk_gs_info(cmd);
+    if (gs)
+-      return gs->info.gs.mode;
++      return gs->mode;
+ 
+    return vk_topology_to_mesa(
+       cmd->vk.dynamic_graphics_state.ia.primitive_topology);
+@@ -1349,9 +1362,9 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+    bool indirect = kk_grid_is_indirect(draw->grid) ||
+                    cmd->state.shaders[MESA_SHADER_TESS_EVAL];
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+-   struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
+-   enum poly_gs_shape shape = gs->info.gs.shape;
+-   uint32_t max_indices = gs->info.gs.max_indices;
++   const struct poly_gs_info *gs = kk_gs_info(cmd);
++   enum poly_gs_shape shape = gs->shape;
++   uint32_t max_indices = gs->max_indices;
+ 
+    enum mesa_prim mode = kk_gs_in_prim(cmd);
+    if (restart)
+@@ -1384,9 +1397,9 @@ kk_upload_geometry_params(struct kk_cmd_buffer *cmd,
+ 
+    if (shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+       /* Metal has no 8-bit indices and restarts 16-bit ones at 0xFFFF */
+-      uint16_t indices[ARRAY_SIZE(gs->info.gs.topology)];
++      uint16_t indices[ARRAY_SIZE(gs->topology)];
+       for (uint32_t i = 0u; i < max_indices; ++i) {
+-         uint8_t index = gs->info.gs.topology[i];
++         uint8_t index = gs->topology[i];
+          indices[i] = index == UINT8_MAX ? UINT16_MAX : index;
+       }
+ 
+@@ -1426,7 +1439,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+    }
+ 
+    if (IS_DIRTY(RS_CULL_MODE) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
+-       IS_SHADER_DIRTY(GEOMETRY)) {
++       IS_SHADER_DIRTY(VERTEX) || IS_SHADER_DIRTY(GEOMETRY)) {
+       /* Only disable rendering if primitive type is culled. */
+       gfx->is_cull_front_and_back =
+          dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
+@@ -1838,7 +1851,7 @@ build_per_draw_upload_mask(struct kk_cmd_buffer *cmd)
+    }
+ 
+    /* So does a GS */
+-   if (cmd->state.shaders[MESA_SHADER_GEOMETRY]) {
++   if (kk_gs_info(cmd)) {
+       mask |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
+    }
+ 
+@@ -2307,10 +2320,10 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+    struct kk_graphics_state *gfx = &cmd->state.gfx;
+    struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+    struct kk_shader *tes = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
+-   struct kk_shader *gs = cmd->state.shaders[MESA_SHADER_GEOMETRY];
++   const struct poly_gs_info *gs = kk_gs_info(cmd);
+    uint64_t vertex_params = gfx->per_draw_data.vertex_params;
+    uint64_t geometry_params = gfx->per_draw_data.geometry_params;
+-   enum poly_gs_shape shape = gs->info.gs.shape;
++   enum poly_gs_shape shape = gs->shape;
+    struct kk_grid grid_vs, grid_gs;
+ 
+    enum mesa_prim mode = kk_gs_in_prim(cmd);
+@@ -2335,7 +2348,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+          .heap = kk_heap(cmd),
+          .vs_outputs = (tes ? tes : vs)->info.outputs_written,
+          .prim = mode,
+-         .max_indices = gs->info.gs.max_indices,
++         .max_indices = gs->max_indices,
+          .shape = shape,
+       };
+ 
+@@ -2383,7 +2396,7 @@ kk_launch_gs_prerast(struct kk_cmd_buffer *cmd,
+    kk_dispatch_compute(enc, grid_gs, local_size);
+ 
+    struct kk_draw_data rast = {
+-      .primitive_type = mesa_prim_to_mtl_primitive_type(gs->info.gs.mode),
++      .primitive_type = mesa_prim_to_mtl_primitive_type(gs->mode),
+    };
+ 
+    if (poly_gs_indexed(shape)) {
+@@ -2409,8 +2422,7 @@ build_draw_data(struct kk_cmd_buffer *cmd, struct kk_draw_command *data,
+                 uint32_t draw_id)
+ {
+    /* Emulated stages rasterize a primitive of their own */
+-   bool emulated = cmd->state.shaders[MESA_SHADER_TESS_EVAL] ||
+-                   cmd->state.shaders[MESA_SHADER_GEOMETRY];
++   bool emulated = cmd->state.shaders[MESA_SHADER_TESS_EVAL] || kk_gs_info(cmd);
+    struct kk_draw_data draw = {
+       .index.gpu = data->index_buffer,
+       .index.el_size_B = data->index_buffer_el_size_B,
+@@ -2463,7 +2475,7 @@ kk_draw(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
+       return;
+ 
+    bool tess = cmd->state.shaders[MESA_SHADER_TESS_EVAL];
+-   bool geom = cmd->state.shaders[MESA_SHADER_GEOMETRY];
++   bool geom = kk_gs_info(cmd);
+    bool fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+ 
+    bool draw_requires_unroll = requires_unroll(cmd, data);
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 5d47d73d5b1..378ee938d8f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1490,6 +1490,7 @@ gather_graphics_pipeline_create_info(
+ 
+       if (s->info.stage == MESA_SHADER_GEOMETRY) {
+          kk_msl_copy(&vs->gs_main, &s->gs_main);
++         info->vs.gs = s->info.gs;
+          gs = s;
+       }
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index b6039438e5c..ea16675ede4 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -90,6 +90,10 @@ struct kk_shader_info {
+          bool has_ds;
+          bool has_depth_write;
+          bool has_stencil_test;
++
++         /* Application or generated GS info, valid when additional_stages_bits
++          * includes a geometry shader */
++         struct poly_gs_info gs;
+       } vs;
+ 
+       struct {

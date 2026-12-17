@@ -1,0 +1,265 @@
+From ec5bb93046a99de2150f4ff68c1a2ad6e1c49cd2 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Wed, 16 Dec 2026 16:30:23 -0800
+Subject: [PATCH] zink: Present by copying through the sw winsys on drisw
+
+No Vulkan implementation on macOS has a surface for X11 windows, so
+kopper cannot present there. On macOS, GLX now creates no kopper
+screen, and zink presents through drisw.
+
+zink_create_screen_sw_present() keeps the winsys of the loader.
+zink_flush_frontbuffer() then maps a non-swapchain resource, copies it
+into a cached displaytarget of that winsys, and displays it. The
+displaytarget is shared memory when the loader supports MIT-SHM.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ .../auxiliary/target-helpers/sw_helper.h      |  2 +-
+ src/gallium/drivers/zink/zink_public.h        |  4 ++
+ src/gallium/drivers/zink/zink_screen.c        | 69 ++++++++++++++++++-
+ src/gallium/drivers/zink/zink_types.h         | 12 ++++
+ src/glx/drisw_glx.c                           | 18 +++--
+ 5 files changed, 96 insertions(+), 9 deletions(-)
+
+diff --git a/src/gallium/auxiliary/target-helpers/sw_helper.h b/src/gallium/auxiliary/target-helpers/sw_helper.h
+index 65fadc481ab..ef8155f9081 100644
+--- a/src/gallium/auxiliary/target-helpers/sw_helper.h
++++ b/src/gallium/auxiliary/target-helpers/sw_helper.h
+@@ -101,7 +101,7 @@ struct pipe_screen *
+ sw_screen_create_zink(struct sw_winsys *winsys, const struct pipe_screen_config *config, bool whatever)
+ {
+ #if defined(GALLIUM_ZINK)
+-   return zink_create_screen(winsys, config);
++   return zink_create_screen_sw_present(winsys, config);
+ #else
+    return NULL;
+ #endif
+diff --git a/src/gallium/drivers/zink/zink_public.h b/src/gallium/drivers/zink/zink_public.h
+index c2fe87325ed..41f25d485a3 100644
+--- a/src/gallium/drivers/zink/zink_public.h
++++ b/src/gallium/drivers/zink/zink_public.h
+@@ -32,6 +32,10 @@ struct pipe_screen_config;
+ struct pipe_screen *
+ zink_create_screen(struct sw_winsys *winsys, const struct pipe_screen_config *config);
+ 
++/* Like zink_create_screen(), but copies non-swapchain frames through the winsys when presenting. */
++struct pipe_screen *
++zink_create_screen_sw_present(struct sw_winsys *winsys, const struct pipe_screen_config *config);
++
+ struct pipe_screen *
+ zink_drm_create_screen(int fd, const struct pipe_screen_config *config, struct renderonly *ro);
+ struct pipe_screen *
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 950af6a8a69..590785492eb 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -46,6 +46,7 @@
+ #include "util/u_string.h"
+ #include "util/perf/u_trace.h"
+ #include "util/u_transfer_helper.h"
++#include "util/box.h"
+ #include "util/hex.h"
+ #include "util/bitscan.h"
+ #include "util/u_qsort.h"
+@@ -54,6 +55,7 @@
+ #include "util/u_cpu_detect.h"
+ 
+ #include "vl/vl_video_buffer.h"
++#include "frontend/sw_winsys.h"
+ 
+ #ifdef HAVE_LIBDRM
+ #include <xf86drm.h>
+@@ -1783,6 +1785,11 @@ zink_destroy_screen(struct pipe_screen *pscreen)
+    }
+    slab_destroy_parent(&screen->transfer_pool);
+    zink_resource_struct_pools_deinit(screen);
++   if (screen->sw_present.winsys) {
++      if (screen->sw_present.dt)
++         screen->sw_present.winsys->displaytarget_destroy(screen->sw_present.winsys, screen->sw_present.dt);
++      simple_mtx_destroy(&screen->sw_present.lock);
++   }
+    ralloc_free(screen);
+    glsl_type_singleton_decref();
+ }
+@@ -2117,6 +2124,48 @@ init_queue(struct zink_screen *screen)
+       screen->queue_video_decode = screen->queue;
+ }
+ 
++/* A loader that can only put images (drisw) gets the frame copied into a displaytarget of its winsys. */
++static void
++zink_sw_present(struct zink_screen *screen, struct pipe_context *pctx, struct pipe_resource *pres,
++                void *winsys_drawable_handle, unsigned nboxes, struct pipe_box *sub_box)
++{
++   struct sw_winsys *ws = screen->sw_present.winsys;
++   struct pipe_transfer *xfer = NULL;
++   struct pipe_box box;
++   unsigned width = pres->width0, height = pres->height0;
++
++   u_box_2d(0, 0, width, height, &box);
++   void *src = pctx->texture_map(pctx, pres, 0, PIPE_MAP_READ, &box, &xfer);
++   if (!src)
++      return;
++
++   simple_mtx_lock(&screen->sw_present.lock);
++   if (!screen->sw_present.dt || screen->sw_present.format != pres->format ||
++       screen->sw_present.width != width || screen->sw_present.height != height) {
++      if (screen->sw_present.dt)
++         ws->displaytarget_destroy(ws, screen->sw_present.dt);
++      screen->sw_present.dt = ws->displaytarget_create(ws, PIPE_BIND_DISPLAY_TARGET, pres->format, width, height,
++                                                       64, NULL, &screen->sw_present.stride);
++      if (screen->sw_present.dt) {
++         screen->sw_present.format = pres->format;
++         screen->sw_present.width = width;
++         screen->sw_present.height = height;
++      }
++   }
++
++   if (screen->sw_present.dt) {
++      void *dst = ws->displaytarget_map(ws, screen->sw_present.dt, PIPE_MAP_WRITE);
++      if (dst) {
++         util_copy_rect(dst, pres->format, screen->sw_present.stride, 0, 0, width, height, src, xfer->stride, 0, 0);
++         ws->displaytarget_unmap(ws, screen->sw_present.dt);
++         ws->displaytarget_display(ws, screen->sw_present.dt, winsys_drawable_handle, nboxes, sub_box);
++      }
++   }
++   simple_mtx_unlock(&screen->sw_present.lock);
++
++   pctx->texture_unmap(pctx, xfer);
++}
++
+ static void
+ zink_flush_frontbuffer(struct pipe_screen *pscreen,
+                        struct pipe_context *pctx,
+@@ -2130,9 +2179,12 @@ zink_flush_frontbuffer(struct pipe_screen *pscreen,
+    struct zink_resource *res = zink_resource(pres);
+    struct zink_context *ctx = zink_context(pctx);
+ 
+-   /* if the surface is no longer a swapchain, this is a no-op */
+-   if (!zink_is_swapchain(res))
++   /* if the surface is no longer a swapchain, this is a no-op unless the loader presents by copying */
++   if (!zink_is_swapchain(res)) {
++      if (screen->sw_present.winsys)
++         zink_sw_present(screen, pctx, pres, winsys_drawable_handle, nboxes, sub_box);
+       return;
++   }
+ 
+    ctx = zink_tc_context_unwrap(pctx);
+ 
+@@ -4373,6 +4425,19 @@ zink_create_screen(struct sw_winsys *winsys, const struct pipe_screen_config *co
+    return &ret->base;
+ }
+ 
++struct pipe_screen *
++zink_create_screen_sw_present(struct sw_winsys *winsys, const struct pipe_screen_config *config)
++{
++   struct pipe_screen *pscreen = zink_create_screen(winsys, config);
++   if (pscreen && winsys) {
++      struct zink_screen *screen = zink_screen(pscreen);
++      screen->sw_present.winsys = winsys;
++      simple_mtx_init(&screen->sw_present.lock, mtx_plain);
++   }
++
++   return pscreen;
++}
++
+ static inline int
+ zink_render_rdev(int fd, int64_t *dev_major, int64_t *dev_minor)
+ {
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index cb0fe7dcbed..a4a9a8f94ed 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1507,6 +1507,9 @@ struct zink_video_format_prop {
+ /* log2 of the number of buckets in zink_screen::buffer_objs */
+ #define ZINK_OBJ_CACHE_BUCKET_BITS 10
+ 
++struct sw_displaytarget;
++struct sw_winsys;
++
+ struct zink_screen {
+    struct pipe_screen base;
+ 
+@@ -1749,6 +1752,15 @@ struct zink_screen {
+    /* indexed by bit depth: 8, 10 */
+    struct zink_video_format_prop video_format_prop_dpb[2];
+    struct zink_video_format_prop video_format_prop_output[2];
++
++   /* Present by copying through the sw winsys, for loaders that cannot create a Vulkan surface (drisw). */
++   struct {
++      struct sw_winsys *winsys;
++      simple_mtx_t lock;
++      struct sw_displaytarget *dt;
++      enum pipe_format format;
++      unsigned width, height, stride;
++   } sw_present;
+ };
+ 
+ static inline struct zink_screen *
+diff --git a/src/glx/drisw_glx.c b/src/glx/drisw_glx.c
+index 6d6a02838ad..29fab198a7d 100644
+--- a/src/glx/drisw_glx.c
++++ b/src/glx/drisw_glx.c
+@@ -43,6 +43,7 @@
+ #include <assert.h>
+ #include <vulkan/vulkan_core.h>
+ #include <vulkan/vulkan_xcb.h>
++#include "util/detect_os.h"
+ #include "util/u_debug.h"
+ #include "util/log.h"
+ #include "kopper_interface.h"
+@@ -684,11 +685,16 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+    __GLXDRIscreen *psp;
+    struct drisw_screen *psc;
+    const struct dri_loader_funcs *loader_funcs;
+-   bool kopper_disable = debug_get_bool_option("LIBGL_KOPPER_DISABLE", false);
+ 
+    /* this is only relevant if zink bits are set */
+    glx_driver &= (GLX_DRIVER_ZINK_INFER | GLX_DRIVER_ZINK_YES);
+-   const char *driver = glx_driver && !kopper_disable ? "zink" : "swrast";
++#if DETECT_OS_APPLE
++   /* No Vulkan driver on macOS has an XCB surface, so kopper cannot present. Zink presents through drisw instead. */
++   const bool use_kopper = false;
++#else
++   const bool use_kopper = glx_driver && !debug_get_bool_option("LIBGL_KOPPER_DISABLE", false);
++#endif
++   const char *driver = use_kopper ? "zink" : "swrast";
+ 
+    psc = calloc(1, sizeof *psc);
+    if (psc == NULL)
+@@ -696,7 +702,7 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+    psc->kopper = !strcmp(driver, "zink");
+    psc->base.driverName = strdup(driver);
+ 
+-   if (glx_driver)
++   if (use_kopper)
+       loader_funcs = &loader_funcs_noshm;
+ #ifdef HAVE_SYS_SHM_H
+    else if (!x11_xcb_display_supports_xshm(XGetXCBConnection(priv->dpy), &xshm_opcode))
+@@ -704,7 +710,7 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+ #endif
+    else
+       loader_funcs = &loader_funcs_shm;
+-   priv->driver = glx_driver ? GLX_DRIVER_ZINK_YES : GLX_DRIVER_SW;
++   priv->driver = use_kopper ? GLX_DRIVER_ZINK_YES : GLX_DRIVER_SW;
+ 
+    if (!dri_screen_init(&psc->base, priv, screen, -1, loader_funcs, driver_name_is_inferred)) {
+       if (!glx_driver || !driver_name_is_inferred)
+@@ -718,7 +724,7 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+    psp->createDrawable = driswCreateDrawable;
+    psp->swapBuffers = driswSwapBuffers;
+ 
+-   if (!glx_driver)
++   if (!use_kopper)
+       psp->copySubBuffer = drisw_copy_sub_buffer;
+ 
+    if (psc->kopper) {
+@@ -747,7 +753,7 @@ driswCreateScreen(int screen, struct glx_display *priv, enum glx_driver glx_driv
+    free(psc);
+ 
+    if (glx_driver & GLX_DRIVER_ZINK_YES && !driver_name_is_inferred)
+-      CriticalErrorMessageF("failed to load driver: %s\n", driver);
++      CriticalErrorMessageF("failed to load driver: zink\n");
+ 
+    return NULL;
+ }

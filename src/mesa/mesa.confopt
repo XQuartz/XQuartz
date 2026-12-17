@@ -2,4 +2,5 @@
 -Degl=disabled \
 -Dllvm=enabled \
 -Dshared-llvm=disabled \
--Dgallium-drivers=softpipe,llvmpipe
+-Dvulkan-loader-rpath=/opt/X11/lib \
+-Dgallium-drivers=softpipe,llvmpipe,zink

@@ -1,0 +1,34 @@
+From ba7fc4c3f46219b1ef75018314704f9eff76b39c Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Thu, 17 Dec 2026 00:21:44 -0800
+Subject: [PATCH] glx: Expose glXGetScreenDriver/Config in glXGetProcAddress
+
+glXGetScreenDriver() and glXGetDriverConfig() are compiled in
+dri_common.c whenever GLX_DIRECT_RENDERING is enabled, including on
+macOS and pseudo-drm. However, GLX_functions[] only listed them under
+GLX_USE_DRM, so glXGetProcAddress() returned NULL for both on those
+platforms.
+
+Guard the entries with !defined(GLX_USE_WINDOWSGL) instead of
+defined(GLX_USE_DRM) so macOS and pseudo-drm expose them while keeping
+Windows behavior unchanged.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/glxcmds.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/glx/glxcmds.c b/src/glx/glxcmds.c
+index 2ba992b4b5e..77c09d3e282 100644
+--- a/src/glx/glxcmds.c
++++ b/src/glx/glxcmds.c
+@@ -2354,7 +2354,7 @@ static const struct name_address_pair GLX_functions[] = {
+    GLX_FUNCTION(glXReleaseTexImageEXT),
+ #endif
+ 
+-#if defined(GLX_DIRECT_RENDERING) && defined(GLX_USE_DRM)
++#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
+    /*** DRI configuration ***/
+    GLX_FUNCTION(glXGetScreenDriver),
+    GLX_FUNCTION(glXGetDriverConfig),

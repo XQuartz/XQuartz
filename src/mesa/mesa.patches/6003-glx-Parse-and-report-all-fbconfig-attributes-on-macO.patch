@@ -1,0 +1,113 @@
+From 8fb5ab94eaf3600d2b0ef01918434ea8687f2693 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Wed, 16 Dec 2026 23:52:58 -0800
+Subject: [PATCH] glx: Parse and report all fbconfig attributes on macOS
+
+The !GLX_USE_APPLEGL guards around the texture-from-pixmap, transparent
+type, and optimal pbuffer size attributes hid them from drisw and zink
+screens on macOS, and caused glXGetFBConfigAttrib to fail for
+GLX_TRANSPARENT_TYPE.
+
+Parse and report these attributes unconditionally, and have
+applegl_create_screen reset the attributes CGL cannot honor back to the
+glx_config_create_list defaults so AppleGL configs keep their previous
+values.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/applegl_glx.c | 21 +++++++++++++++++++++
+ src/glx/glxconfig.c   |  4 ----
+ src/glx/glxext.c      |  2 --
+ 3 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/src/glx/applegl_glx.c b/src/glx/applegl_glx.c
+index 24d19496c00..25805db68c6 100644
+--- a/src/glx/applegl_glx.c
++++ b/src/glx/applegl_glx.c
+@@ -580,6 +580,25 @@ static const struct glx_drawable_vtable applegl_drawable_vtable = {
+    .release_tex_image  = applegl_release_tex_image,
+ };
+ 
++/* CGL does not support texture-from-pixmap, transparent pixels, or optimal
++ * pbuffer sizes. Reset any server-reported values back to the defaults from
++ * glx_config_create_list().
++ */
++static void
++applegl_clear_unsupported_attribs(struct glx_config *configs)
++{
++   for (struct glx_config *c = configs; c; c = c->next) {
++      c->transparentPixel = GLX_NONE;
++      c->bindToTextureRgb = GLX_DONT_CARE;
++      c->bindToTextureRgba = GLX_DONT_CARE;
++      c->bindToMipmapTexture = GLX_DONT_CARE;
++      c->bindToTextureTargets = GLX_DONT_CARE;
++      c->yInverted = GLX_DONT_CARE;
++      c->optimalPbufferWidth = 0;
++      c->optimalPbufferHeight = 0;
++   }
++}
++
+ struct glx_screen *
+ applegl_create_screen(int screen, struct glx_display * priv)
+ {
+@@ -590,6 +609,8 @@ applegl_create_screen(int screen, struct glx_display * priv)
+       return NULL;
+ 
+    glx_screen_init(psc, screen, priv);
++   applegl_clear_unsupported_attribs(psc->configs);
++   applegl_clear_unsupported_attribs(psc->visuals);
+    psc->vtable = &applegl_screen_vtable;
+    psc->drawable_vtable = &applegl_drawable_vtable;
+ 
+diff --git a/src/glx/glxconfig.c b/src/glx/glxconfig.c
+index 5cf3fd7cf2f..abb44c7ccbc 100644
+--- a/src/glx/glxconfig.c
++++ b/src/glx/glxconfig.c
+@@ -103,11 +103,9 @@ glx_config_get(struct glx_config * mode, int attribute, int *value_return)
+    case GLX_LEVEL:
+       *value_return = mode->level;
+       return 0;
+-#ifndef GLX_USE_APPLEGL               /* This isn't supported by CGL. */
+    case GLX_TRANSPARENT_TYPE_EXT:
+       *value_return = mode->transparentPixel;
+       return 0;
+-#endif
+    case GLX_TRANSPARENT_RED_VALUE:
+       *value_return = mode->transparentRed;
+       return 0;
+@@ -153,14 +151,12 @@ glx_config_get(struct glx_config * mode, int attribute, int *value_return)
+    case GLX_MAX_PBUFFER_PIXELS:
+       *value_return = mode->maxPbufferPixels;
+       return 0;
+-#ifndef GLX_USE_APPLEGL               /* These aren't supported by CGL. */
+    case GLX_OPTIMAL_PBUFFER_WIDTH_SGIX:
+       *value_return = mode->optimalPbufferWidth;
+       return 0;
+    case GLX_OPTIMAL_PBUFFER_HEIGHT_SGIX:
+       *value_return = mode->optimalPbufferHeight;
+       return 0;
+-#endif
+    case GLX_SAMPLE_BUFFERS_SGIS:
+       *value_return = mode->sampleBuffers;
+       return 0;
+diff --git a/src/glx/glxext.c b/src/glx/glxext.c
+index cb3ac3e6a5a..feb481d65a2 100644
+--- a/src/glx/glxext.c
++++ b/src/glx/glxext.c
+@@ -549,7 +549,6 @@ __glXInitializeVisualConfigFromTags(struct glx_config * config, int count,
+          /* We ignore this tag.  See the comment above this function. */
+          ++bp;
+          break;
+-#ifndef GLX_USE_APPLEGL
+       case GLX_BIND_TO_TEXTURE_RGB_EXT:
+          config->bindToTextureRgb = *bp++;
+          break;
+@@ -565,7 +564,6 @@ __glXInitializeVisualConfigFromTags(struct glx_config * config, int count,
+       case GLX_Y_INVERTED_EXT:
+          config->yInverted = *bp++;
+          break;
+-#endif
+       case GLX_FRAMEBUFFER_SRGB_CAPABLE_EXT:
+          config->sRGBCapable = *bp++;
+          break;

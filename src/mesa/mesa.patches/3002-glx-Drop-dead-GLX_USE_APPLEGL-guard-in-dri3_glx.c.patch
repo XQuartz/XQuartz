@@ -1,0 +1,28 @@
+From c992e34c3810d9c241f56273117d018cb06d3a55 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Thu, 17 Dec 2026 10:43:46 -0800
+Subject: [PATCH] glx: Drop dead GLX_USE_APPLEGL guard in dri3_glx.c
+
+src/glx/dri3_glx.c is only compiled for the drm and pseudo-drm
+platforms, where GLX_USE_APPLEGL is never defined. Remove the redundant
+!defined(GLX_USE_APPLEGL) check.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/dri3_glx.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/glx/dri3_glx.c b/src/glx/dri3_glx.c
+index 058ed81005a..2b685ae71de 100644
+--- a/src/glx/dri3_glx.c
++++ b/src/glx/dri3_glx.c
+@@ -55,7 +55,7 @@
+  *   Kristian Høgsberg (krh@redhat.com)
+  */
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
++#if defined(GLX_DIRECT_RENDERING)
+ 
+ #include <X11/Xlib.h>
+ #include <X11/Xlib-xcb.h>

@@ -1,0 +1,32 @@
+From 6c60ee16d0e5ea1cadd07e8bf4ec915974081ccd Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Wed, 16 Dec 2026 23:52:06 -0800
+Subject: [PATCH] glx: Run DRI screen teardown on macOS
+
+On macOS, libGL also includes the drisw and zink backends, whose screens
+allocate a DRI frontend screen. Gating teardown in FreeScreenConfigs()
+on !defined(GLX_USE_APPLEGL) skipped driDestroyScreen() for them.
+
+Run DRI screen teardown whenever GLX_DIRECT_RENDERING is enabled.
+AppleGL screens leave deinitScreen and frontend_screen NULL, and
+driDestroyScreen(NULL) is a no-op.
+
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/glxext.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/glx/glxext.c b/src/glx/glxext.c
+index 25afc11f593..71e602982b4 100644
+--- a/src/glx/glxext.c
++++ b/src/glx/glxext.c
+@@ -236,7 +236,7 @@ FreeScreenConfigs(struct glx_display * priv)
+          continue;
+       glx_screen_cleanup(psc);
+ 
+-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
++#if defined(GLX_DIRECT_RENDERING)
+       if (psc->driScreen.deinitScreen)
+          psc->driScreen.deinitScreen(psc);
+       /* Free the direct rendering per screen data */
