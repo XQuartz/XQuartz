@@ -628,3 +628,12 @@
 [submodule "src/vulkan/glslang"]
 	path = src/vulkan/glslang
 	url = https://github.com/KhronosGroup/glslang.git
+[submodule "src/vulkan/SPIRV-Headers"]
+	path = src/vulkan/SPIRV-Headers
+	url = https://github.com/KhronosGroup/SPIRV-Headers.git
+[submodule "src/vulkan/SPIRV-Tools"]
+	path = src/vulkan/SPIRV-Tools
+	url = https://github.com/KhronosGroup/SPIRV-Tools.git
+[submodule "src/vulkan/SPIRV-LLVM-Translator"]
+	path = src/vulkan/SPIRV-LLVM-Translator
+	url = https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git

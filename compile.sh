@@ -139,6 +139,9 @@ ARCHS_LIB_BINCOMPAT_2_7="x86_64"
 ARCHS_LLVM="${ARCHS_EXEC}"
 # zink and the Vulkan loader are not built for the i386 slice
 ARCHS_VULKAN="${ARCHS_EXEC}"
+# KosmicKrisp needs Apple silicon.  Its shader compilers run on the build machine, so their libraries need no x86_64
+# slice.
+ARCHS_KOSMICKRISP="arm64"
 
 if [ -d "${SDKROOT_i386}" -a -d "${XCODE_i386}" ] ; then
     ARCHS_LIB="${ARCHS_LIB} i386"
@@ -1165,6 +1168,11 @@ do_cmake_build src/vulkan/Vulkan-Loader VULKAN
 # Mesa needs glslangValidator at build time for lavapipe (-Dvulkan-drivers=swrast).  Enable this when we add
 # lavapipe/swrast support.
 #do_cmake_build src/vulkan/glslang VULKAN
+
+# Libraries that Mesa links into its precompiled shader compilers for KosmicKrisp.  They are build support only and
+# install into their own prefix, which do_removals() drops from the package.
+do_cmake_build src/vulkan/SPIRV-Tools KOSMICKRISP
+do_cmake_build src/vulkan/SPIRV-LLVM-Translator KOSMICKRISP
 
 do_meson_build src/mesa/mesa LIB
 do_meson_build src/mesa/glu LIB
