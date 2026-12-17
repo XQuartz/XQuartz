@@ -637,3 +637,6 @@
 [submodule "src/vulkan/SPIRV-LLVM-Translator"]
 	path = src/vulkan/SPIRV-LLVM-Translator
 	url = https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git
+[submodule "src/xorg/app/xdriinfo"]
+	path = src/xorg/app/xdriinfo
+	url = https://gitlab.freedesktop.org/xorg/app/xdriinfo.git

@@ -1216,7 +1216,8 @@ sudo ln -s Xquartz ${DESTDIR}${PREFIX}/bin/X
 sudo rm -f ${PREFIX}/bin/X
 sudo ln -s Xquartz ${PREFIX}/bin/X
 
-# TODO: Do we want to do anything with the tests?
+# TODO: Install these into /opt/X11demos and don't ship them
+#do_meson_build src/xorg/app/xdriinfo EXEC
 #do_meson_build src/xorg/test/rendercheck EXEC
 #do_autotools_build src/xorg/test/x11perf EXEC
 #do_autotools_build src/xorg/test/xhiv EXEC
