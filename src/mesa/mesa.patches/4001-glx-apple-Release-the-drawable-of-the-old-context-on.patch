@@ -1,7 +1,7 @@
-From e982c9f5dcd2c94024084a770e2f666f36a5cc27 Mon Sep 17 00:00:00 2001
+From 7aa44af613234277b5fe2b9836e796599be6dcc0 Mon Sep 17 00:00:00 2001
 From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
 Date: Tue, 15 Dec 2026 22:09:17 -0800
-Subject: [PATCH 5005/5009] glx/apple: Release the drawable of the old context
+Subject: [PATCH 4001/4005] glx/apple: Release the drawable of the old context
  on a switch
 
 A switch to another context now releases the drawable of the old
@@ -17,10 +17,10 @@ Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
  1 file changed, 15 insertions(+), 4 deletions(-)
 
 diff --git a/src/glx/apple/apple_glx_context.c b/src/glx/apple/apple_glx_context.c
-index 1508a596afb..c11d80a9510 100644
+index 6671a2c024d..ba7f35daf02 100644
 --- a/src/glx/apple/apple_glx_context.c
 +++ b/src/glx/apple/apple_glx_context.c
-@@ -327,6 +327,21 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+@@ -359,6 +359,21 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
                          (void *) (ac ? ac->context_obj : NULL));
  #endif
  
@@ -40,9 +40,9 @@ index 1508a596afb..c11d80a9510 100644
 +   }
 +
     /* This a common path for GLUT and other apps, so special case it. */
-    if (ac && ac->drawable && ac->drawable->drawable == drawable) {
-       same_drawable = true;
-@@ -335,10 +350,6 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+    if (ac && ac->drawable && ac->drawable->drawable == drawable
+        && !(APPLE_GLX_DRAWABLE_SURFACE == ac->drawable->type
+@@ -369,10 +384,6 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
           return false;
     }
  

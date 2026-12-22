@@ -1,7 +1,7 @@
-From 9f469edb8070431389186e5604a32de27f3916e3 Mon Sep 17 00:00:00 2001
+From 33446cbef13fc52af7c71c55248e3c3364887dc8 Mon Sep 17 00:00:00 2001
 From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
 Date: Tue, 15 Dec 2026 16:06:09 -0800
-Subject: [PATCH 5003/5009] glx: Switch indirect contexts with a single
+Subject: [PATCH 3003/3004] glx: Switch indirect contexts with a single
  MakeCurrent request
 
 Since cf9debb6397a, switching indirect contexts sent separate unbind and

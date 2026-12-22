@@ -1,7 +1,7 @@
-From e7db581ba7ab521d78ce54a6ed43fc02d439eaa9 Mon Sep 17 00:00:00 2001
+From 0d8db125862ab3afdd0cd5abc1d7120dc65b841d Mon Sep 17 00:00:00 2001
 From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
 Date: Tue, 15 Dec 2026 22:09:18 -0800
-Subject: [PATCH 5006/5009] glx/apple: Leave no context current after a failed
+Subject: [PATCH 4002/4005] glx/apple: Leave no context current after a failed
  bind
 
 A failed bind has no unbind that follows it, so the bind clears the
@@ -17,10 +17,10 @@ Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
  1 file changed, 27 insertions(+), 2 deletions(-)
 
 diff --git a/src/glx/apple/apple_glx_context.c b/src/glx/apple/apple_glx_context.c
-index c11d80a9510..7287083433c 100644
+index ba7f35daf02..36138bfda11 100644
 --- a/src/glx/apple/apple_glx_context.c
 +++ b/src/glx/apple/apple_glx_context.c
-@@ -233,6 +233,20 @@ apple_glx_create_context(void **ptr, Display * dpy, int screen,
+@@ -262,6 +262,20 @@ apple_glx_create_context(void **ptr, Display * dpy, int screen,
     return false;
  }
  
@@ -41,7 +41,7 @@ index c11d80a9510..7287083433c 100644
  void
  apple_glx_destroy_context(void **ptr, Display * dpy)
  {
-@@ -391,6 +405,11 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+@@ -419,6 +433,11 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
        if (error) {
           apple_glx_log_error("%s: drawable is None, error is: %d",
                                __func__, error);
@@ -53,8 +53,8 @@ index c11d80a9510..7287083433c 100644
        } else {
           apple_glx_log_debug("%s: drawable is None", __func__);
        }
-@@ -418,8 +437,10 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
-    }
+@@ -451,8 +470,10 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+       clear_drawable(ac);
  
     if (NULL == newagd) {
 -      if (apple_glx_surface_create(dpy, ac->screen, drawable, &newagd))
@@ -63,9 +63,9 @@ index c11d80a9510..7287083433c 100644
           return true;
 +      }
  
-       /* The drawable is referenced once by apple_glx_surface_create. */
+       /* apple_glx_surface_create() takes two references: one for the context and one for the surface itself. */
  
-@@ -474,6 +495,8 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+@@ -499,6 +520,8 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
     if (kCGLNoError != cglerr) {
        fprintf(stderr, "set current error: %s\n",
                apple_cgl.error_string(cglerr));
@@ -74,7 +74,7 @@ index c11d80a9510..7287083433c 100644
        return true;
     }
  
-@@ -492,8 +515,10 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+@@ -515,8 +538,10 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
     case APPLE_GLX_DRAWABLE_SURFACE:
     case APPLE_GLX_DRAWABLE_PIXMAP:
        if (ac->drawable->callbacks.make_current) {

@@ -1,7 +1,7 @@
-From a4db6eedf773f6a343cc43e08bcda116160924f6 Mon Sep 17 00:00:00 2001
+From b7b9ee668186536735393d89423f4dc92e3a9c7a Mon Sep 17 00:00:00 2001
 From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
 Date: Tue, 15 Dec 2026 16:05:31 -0800
-Subject: [PATCH 5002/5009] glx: Add optional rebind callback for same-backend
+Subject: [PATCH 3002/3004] glx: Add optional rebind callback for same-backend
  context switches
 
 Since cf9debb6397a, MakeContextCurrent() always unbinds the old context
@@ -23,10 +23,10 @@ Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
  2 files changed, 54 insertions(+)
 
 diff --git a/src/glx/glxclient.h b/src/glx/glxclient.h
-index 5f2971dff92..423033ec9e5 100644
+index d27acb75c72..0ddfeab8403 100644
 --- a/src/glx/glxclient.h
 +++ b/src/glx/glxclient.h
-@@ -234,6 +234,12 @@ struct glx_context_vtable {
+@@ -235,6 +235,12 @@ struct glx_context_vtable {
     void (*destroy)(struct glx_context *ctx);
     int (*bind)(struct glx_context *context, GLXDrawable draw, GLXDrawable read);
     void (*unbind)(struct glx_context *context);

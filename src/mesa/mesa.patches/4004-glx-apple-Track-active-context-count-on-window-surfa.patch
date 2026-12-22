@@ -1,7 +1,7 @@
-From 6acceb216a64aceaf50fc0f4c52221965f71f241 Mon Sep 17 00:00:00 2001
+From 8b86911c906492af22587f9011d100b0e19a3f50 Mon Sep 17 00:00:00 2001
 From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
 Date: Tue, 15 Dec 2026 16:58:00 -0800
-Subject: [PATCH 5008/5009] glx/apple: Track active context count on window
+Subject: [PATCH 4004/4005] glx/apple: Track active context count on window
  surfaces
 
 Upcoming changes to the context release path need to know whether any
@@ -16,16 +16,16 @@ helpers across all bind, unbind, failed-bind, update, and destroy paths.
 Generated-by: LLM
 Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
 ---
- src/glx/apple/apple_glx_context.c  | 64 +++++++++++++++++-------------
- src/glx/apple/apple_glx_drawable.h |  8 ++++
- src/glx/apple/apple_glx_surface.c  | 25 ++++++++++++
- 3 files changed, 69 insertions(+), 28 deletions(-)
+ src/glx/apple/apple_glx_context.c  | 54 +++++++++++++++++++-----------
+ src/glx/apple/apple_glx_drawable.h |  8 +++++
+ src/glx/apple/apple_glx_surface.c  | 24 +++++++++++++
+ 3 files changed, 67 insertions(+), 19 deletions(-)
 
 diff --git a/src/glx/apple/apple_glx_context.c b/src/glx/apple/apple_glx_context.c
-index 06eea960040..17f7a0e00be 100644
+index 6efba3b72ff..ab1a5a25528 100644
 --- a/src/glx/apple/apple_glx_context.c
 +++ b/src/glx/apple/apple_glx_context.c
-@@ -233,10 +233,32 @@ apple_glx_create_context(void **ptr, Display * dpy, int screen,
+@@ -262,10 +262,32 @@ apple_glx_create_context(void **ptr, Display * dpy, int screen,
     return false;
  }
  
@@ -33,7 +33,7 @@ index 06eea960040..17f7a0e00be 100644
 +static void
 +context_bind_drawable(struct apple_glx_context *ac, struct apple_glx_drawable *d)
 +{
-+   ac->drawable = d;
++   set_drawable(ac, d);
 +   apple_glx_surface_increment_context_use(d);
 +}
 +
@@ -46,7 +46,7 @@ index 06eea960040..17f7a0e00be 100644
 +   if (!d)
 +      return;
 +
-+   ac->drawable = NULL;
++   set_drawable(ac, NULL);
 +   apple_glx_surface_decrement_context_use(d);
 +   d->destroy(d);
 +}
@@ -61,7 +61,7 @@ index 06eea960040..17f7a0e00be 100644
   */
  static void
  context_drop_failed_bind(struct apple_glx_context *ac, struct apple_glx_context *oldac)
-@@ -245,6 +267,8 @@ context_drop_failed_bind(struct apple_glx_context *ac, struct apple_glx_context
+@@ -274,6 +296,8 @@ context_drop_failed_bind(struct apple_glx_context *ac, struct apple_glx_context
        apple_cgl.set_current_context(NULL);
        ac->is_current = false;
     }
@@ -70,7 +70,7 @@ index 06eea960040..17f7a0e00be 100644
  }
  
  void
-@@ -295,9 +319,7 @@ apple_glx_destroy_context(void **ptr, Display * dpy)
+@@ -324,9 +348,7 @@ apple_glx_destroy_context(void **ptr, Display * dpy)
      * an abort due to an attempted deadlock.  This is why we earlier
      * removed the ac pointer from the double-linked list.
      */
@@ -81,7 +81,7 @@ index 06eea960040..17f7a0e00be 100644
  
     if (apple_cgl.destroy_pixel_format(ac->pixel_format_obj)) {
        fprintf(stderr, "error: destroying pixel format in %s\n", __func__);
-@@ -346,11 +368,7 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+@@ -378,11 +400,7 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
      */
     if (oldac && ac && oldac != ac) {
        oldac->is_current = false;
@@ -94,71 +94,61 @@ index 06eea960040..17f7a0e00be 100644
  
        /* Invalidate this to prevent surface recreation. */
        oldac->last_surface_window = None;
-@@ -371,10 +389,7 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+@@ -405,7 +423,7 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
        if (oldac) {
           oldac->is_current = false;
  
--         if (oldac->drawable) {
--            oldac->drawable->destroy(oldac->drawable);
--            oldac->drawable = NULL;
--         }
+-         clear_drawable(oldac);
 +         context_unbind_drawable(oldac);
  
           /* Invalidate this to prevent surface recreation. */
           oldac->last_surface_window = None;
-@@ -394,10 +409,7 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+@@ -425,7 +443,7 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
        if (apple_cgl.clear_drawable(ac->context_obj))
           error = true;
  
--      if (ac->drawable) {
--         ac->drawable->destroy(ac->drawable);
--         ac->drawable = NULL;
--      }
+-      clear_drawable(ac);
 +      context_unbind_drawable(ac);
  
        /* Invalidate this to prevent surface recreation. */
        ac->last_surface_window = None;
-@@ -434,10 +446,8 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
-     * Try to destroy the old drawable, so long as the new one
+@@ -469,7 +487,7 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
      * isn't the old. 
      */
--   if (ac->drawable && !same_drawable) {
--      ac->drawable->destroy(ac->drawable);
--      ac->drawable = NULL;
--   }
-+   if (ac->drawable && !same_drawable)
+    if (ac->drawable && !same_drawable)
+-      clear_drawable(ac);
 +      context_unbind_drawable(ac);
  
     if (NULL == newagd) {
        if (apple_glx_surface_create(dpy, ac->screen, drawable, &newagd)) {
-@@ -469,7 +479,7 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
-       newagd->reference(newagd);
+@@ -493,7 +511,7 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+        */
  
        /* Save the new drawable with the context structure. */
--      ac->drawable = newagd;
+-      set_drawable(ac, newagd);
 +      context_bind_drawable(ac, newagd);
     }
     else {
        /* We are reusing an existing drawable structure. */
-@@ -479,7 +489,7 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+@@ -503,7 +521,7 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
           /* The drawable_find above retained a reference for us. */
        }
        else {
--         ac->drawable = newagd;
+-         set_drawable(ac, newagd);
 +         context_bind_drawable(ac, newagd);
        }
     }
  
-@@ -677,8 +687,6 @@ apple_glx_context_update(Display * dpy, void *ptr)
+@@ -704,8 +722,6 @@ apple_glx_context_update(Display * dpy, void *ptr)
  
           ac->last_surface_window = d->drawable;
  
--         ac->drawable = NULL;
+-         set_drawable(ac, NULL);
 -
           /* 
            * This will destroy the surface drawable if there are 
            * no references to it.  
-@@ -686,7 +694,7 @@ apple_glx_context_update(Display * dpy, void *ptr)
+@@ -713,7 +729,7 @@ apple_glx_context_update(Display * dpy, void *ptr)
            * If there are references to it, then it's probably made
            * current in another context.
            */
@@ -168,21 +158,21 @@ index 06eea960040..17f7a0e00be 100644
     }
  }
 diff --git a/src/glx/apple/apple_glx_drawable.h b/src/glx/apple/apple_glx_drawable.h
-index 7c362a1951d..0af85916bfb 100644
+index db2b4827b3c..33ed11272c9 100644
 --- a/src/glx/apple/apple_glx_drawable.h
 +++ b/src/glx/apple/apple_glx_drawable.h
-@@ -68,6 +68,8 @@ struct apple_glx_surface
-     */
-    unsigned int key[2];
-    bool pending_destroy;
+@@ -79,6 +79,8 @@ struct apple_glx_surface
+    bool destroy_deferred;
+    /* True while the creating thread is still initializing the surface.  Protected by the drawables list lock. */
+    bool creating;
 +   /* Number of contexts currently bound to this surface. */
 +   unsigned int context_use_count;
  };
  
  struct apple_glx_pbuffer
-@@ -192,6 +194,12 @@ bool apple_glx_surface_create(Display * dpy, int screen, GLXDrawable drawable,
- 
- void apple_glx_surface_destroy(unsigned int uid);
+@@ -222,6 +224,12 @@ void apple_glx_surface_destroy(unsigned int uid);
+  */
+ void apple_glx_surface_reap_destroyed(void);
  
 +/* Track how many contexts are bound to a surface drawable (no-op for other
 + * drawable types).
@@ -194,10 +184,10 @@ index 7c362a1951d..0af85916bfb 100644
   *
   * SkyLight places the surface at the window bottom after each CGLUpdateContext().  This function moves the surface to
 diff --git a/src/glx/apple/apple_glx_surface.c b/src/glx/apple/apple_glx_surface.c
-index c30c7a5b3c8..2a9c14d9b4f 100644
+index e28a6d2c34a..200c6fa5823 100644
 --- a/src/glx/apple/apple_glx_surface.c
 +++ b/src/glx/apple/apple_glx_surface.c
-@@ -113,6 +113,30 @@ apple_glx_surface_update_context(const struct apple_glx_surface *s, CGLContextOb
+@@ -117,6 +117,30 @@ apple_glx_surface_update_context(const struct apple_glx_surface *s, CGLContextOb
     apple_glx_surface_fix_position(s, context_obj);
  }
  
@@ -228,14 +218,6 @@ index c30c7a5b3c8..2a9c14d9b4f 100644
  static bool
  surface_make_current(struct apple_glx_context *ac,
                       struct apple_glx_drawable *d)
-@@ -203,6 +227,7 @@ create_surface(Display * dpy, int screen, struct apple_glx_drawable *d)
-    assert(None != d->drawable);
- 
-    s->pending_destroy = false;
-+   s->context_use_count = 0;
- 
-    if (XAppleDRICreateSurface(dpy, screen, d->drawable, id, key, &s->uid)) {
-       xp_error error;
 -- 
 2.54.0 (Apple Git-156)
 

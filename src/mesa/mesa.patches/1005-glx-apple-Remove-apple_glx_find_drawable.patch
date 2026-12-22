@@ -1,0 +1,65 @@
+From d9b75f34d42b85b2404da6de66459c976a9a898f Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Mon, 21 Dec 2026 18:49:58 -0800
+Subject: [PATCH 1005/1005] glx/apple: Remove apple_glx_find_drawable
+
+Nothing calls the function. It returned a drawable without a reference,
+so a caller could not use the result safely once the drawables list lock
+was dropped.
+
+Backport-to: 26.3
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/apple/apple_glx_drawable.c | 19 -------------------
+ src/glx/apple/apple_glx_drawable.h |  4 ----
+ 2 files changed, 23 deletions(-)
+
+diff --git a/src/glx/apple/apple_glx_drawable.c b/src/glx/apple/apple_glx_drawable.c
+index 1ecd4907a1c..5d103db514e 100644
+--- a/src/glx/apple/apple_glx_drawable.c
++++ b/src/glx/apple/apple_glx_drawable.c
+@@ -82,25 +82,6 @@ unlock_drawables_list(void)
+    }
+ }
+ 
+-struct apple_glx_drawable *
+-apple_glx_find_drawable(Display * dpy, GLXDrawable drawable)
+-{
+-   struct apple_glx_drawable *i, *agd = NULL;
+-
+-   lock_drawables_list();
+-
+-   for (i = drawables_list; i; i = i->next) {
+-      if (i->drawable == drawable) {
+-         agd = i;
+-         break;
+-      }
+-   }
+-
+-   unlock_drawables_list();
+-
+-   return agd;
+-}
+-
+ static void
+ drawable_lock(struct apple_glx_drawable *agd)
+ {
+diff --git a/src/glx/apple/apple_glx_drawable.h b/src/glx/apple/apple_glx_drawable.h
+index 5b429d8fc08..db2b4827b3c 100644
+--- a/src/glx/apple/apple_glx_drawable.h
++++ b/src/glx/apple/apple_glx_drawable.h
+@@ -156,10 +156,6 @@ struct apple_glx_drawable
+ 
+ struct apple_glx_context;
+ 
+-/* May return NULL if not found */
+-struct apple_glx_drawable *apple_glx_find_drawable(Display * dpy,
+-                                                   GLXDrawable drawable);
+-
+ /* Returns true on error and locks the agd result with a reference. */
+ bool apple_glx_drawable_create(Display * dpy,
+                                int screen,
+-- 
+2.54.0 (Apple Git-156)
+

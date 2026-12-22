@@ -1,7 +1,7 @@
-From 492feb45477d79b49a4a913c47dfe666698abcb7 Mon Sep 17 00:00:00 2001
+From c44c71fdf64b37d190548af8542be9a42cd719a0 Mon Sep 17 00:00:00 2001
 From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
 Date: Tue, 15 Dec 2026 22:09:14 -0800
-Subject: [PATCH 5004/5009] glx/apple: Implement rebind for same-backend
+Subject: [PATCH 3004/3004] glx/apple: Implement rebind for same-backend
  context switches
 
 Implement applegl_rebind_context() to pass the old context directly to
@@ -17,10 +17,10 @@ Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
  1 file changed, 27 insertions(+)
 
 diff --git a/src/glx/applegl_glx.c b/src/glx/applegl_glx.c
-index 774f6b7138a..8112825a388 100644
+index 30872a2ff20..978f30c7152 100644
 --- a/src/glx/applegl_glx.c
 +++ b/src/glx/applegl_glx.c
-@@ -93,6 +93,32 @@ applegl_unbind_context(struct glx_context *gc)
+@@ -94,6 +94,32 @@ applegl_unbind_context(struct glx_context *gc)
     }
  }
  
@@ -53,7 +53,7 @@ index 774f6b7138a..8112825a388 100644
  static void
  applegl_wait_gl(struct glx_context *gc)
  {
-@@ -136,6 +162,7 @@ static const struct glx_context_vtable applegl_context_vtable = {
+@@ -137,6 +163,7 @@ static const struct glx_context_vtable applegl_context_vtable = {
     .destroy             = applegl_destroy_context,
     .bind                = applegl_bind_context,
     .unbind              = applegl_unbind_context,

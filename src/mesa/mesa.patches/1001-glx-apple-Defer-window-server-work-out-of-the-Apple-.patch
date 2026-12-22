@@ -1,0 +1,790 @@
+From c01c6e4b1b451b3f4d26b85ea18fc7125fd2af15 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Sun, 20 Dec 2026 09:16:45 -0800
+Subject: [PATCH 1001/1005] glx/apple: Defer window-server work out of the
+ Apple-DRI notify handler
+
+Xlib invokes the surface notify handler with the display lock held. The
+handler made window-server calls, so the display lock stayed held until
+the window server responded.
+
+The handler now only marks state. A GL thread applies pending updates
+and reaps destroyed surfaces on its next GL call, so a destroyed surface
+stays allocated until a GL thread makes such a call.
+
+Backport-to: 26.3
+Link: https://github.com/XQuartz/XQuartz/issues/559
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/apple/apple_glx.c              |   7 +-
+ src/glx/apple/apple_glx_context.c      | 111 +++++++++++++------------
+ src/glx/apple/apple_glx_context.h      |   7 +-
+ src/glx/apple/apple_glx_drawable.c     |  81 +++++++++++++++---
+ src/glx/apple/apple_glx_drawable.h     |  45 ++++++++--
+ src/glx/apple/apple_glx_surface.c      |  91 ++++++++++----------
+ src/glx/apple/apple_glx_surface_mask.h |   5 +-
+ src/glx/apple/apple_glx_surface_mask.m |  31 ++++---
+ 8 files changed, 244 insertions(+), 134 deletions(-)
+
+diff --git a/src/glx/apple/apple_glx.c b/src/glx/apple/apple_glx.c
+index 5267f3f17fe..92456265d38 100644
+--- a/src/glx/apple/apple_glx.c
++++ b/src/glx/apple/apple_glx.c
+@@ -55,6 +55,9 @@ apple_get_dri_event_base(void)
+    return dri_event_base;
+ }
+ 
++/* Xlib invokes this callback with the display lock held.  Do no window-server work here.  Mark the surface or the
++ * contexts instead.  A GL thread applies the update later, in swap buffers or glViewport.
++ */
+ static void
+ surface_notify_handler(Display * dpy, unsigned int uid, int kind)
+ {
+@@ -69,7 +72,7 @@ surface_notify_handler(Display * dpy, unsigned int uid, int kind)
+    case AppleDRISurfaceNotifyChanged:{
+          int updated;
+ 
+-         updated = apple_glx_context_surface_changed(uid, pthread_self());
++         updated = apple_glx_context_surface_changed(uid);
+ 
+          apple_glx_log_debug("surface notify updated %d", updated);
+       }
+@@ -167,6 +170,8 @@ apple_glx_swap_buffers(Display * dpy, void *ptr)
+ 
+    XAppleDRIResendSurfaceShape(dpy);
+ 
++   apple_glx_context_apply_update(ac);
++
+    apple_cgl.flush_drawable(ac->context_obj);
+ }
+ 
+diff --git a/src/glx/apple/apple_glx_context.c b/src/glx/apple/apple_glx_context.c
+index 1508a596afb..1e3059d1271 100644
+--- a/src/glx/apple/apple_glx_context.c
++++ b/src/glx/apple/apple_glx_context.c
+@@ -162,7 +162,6 @@ apple_glx_create_context(void **ptr, Display * dpy, int screen,
+    ac->context_obj = NULL;
+    ac->pixel_format_obj = NULL;
+    ac->drawable = NULL;
+-   ac->thread_id = pthread_self();
+    ac->screen = screen;
+    ac->double_buffered = false;
+    ac->uses_stereo = false;
+@@ -299,6 +298,7 @@ apple_glx_destroy_context(void **ptr, Display * dpy)
+ 
+    *ptr = NULL;
+ 
++   apple_glx_surface_reap_destroyed();
+    apple_glx_garbage_collect_drawables(dpy);
+ }
+ 
+@@ -317,6 +317,8 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+    if (dpy != NULL)
+       XAppleDRIResendSurfaceShape(dpy);
+ 
++   apple_glx_surface_reap_destroyed();
++
+ #if 0
+    apple_glx_log_debug("%s: oldac %p ac %p drawable 0x%lx",
+                         __func__, (void *) oldac, (void *) ac, drawable);
+@@ -328,7 +330,9 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+ #endif
+ 
+    /* This a common path for GLUT and other apps, so special case it. */
+-   if (ac && ac->drawable && ac->drawable->drawable == drawable) {
++   if (ac && ac->drawable && ac->drawable->drawable == drawable
++       && !(APPLE_GLX_DRAWABLE_SURFACE == ac->drawable->type
++            && atomic_load_explicit(&ac->drawable->types.surface.pending_destroy, memory_order_acquire))) {
+       same_drawable = true;
+ 
+       if (ac->is_current)
+@@ -388,13 +392,20 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+    }
+ 
+    /* This is an optimisation to avoid searching for the current drawable. */
+-   if (ac->drawable && ac->drawable->drawable == drawable) {
++   if (same_drawable) {
+       newagd = ac->drawable;
+    }
+    else {
+       /* Find the drawable if possible, and retain a reference to it. */
+       newagd =
+          apple_glx_drawable_find(drawable, APPLE_GLX_DRAWABLE_REFERENCE);
++
++      /* Do not bind to a surface the server has already destroyed; create a new one instead. */
++      if (newagd && APPLE_GLX_DRAWABLE_SURFACE == newagd->type
++          && atomic_load_explicit(&newagd->types.surface.pending_destroy, memory_order_acquire)) {
++         newagd->destroy(newagd);
++         newagd = NULL;
++      }
+    }
+ 
+    /*
+@@ -410,28 +421,20 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+       if (apple_glx_surface_create(dpy, ac->screen, drawable, &newagd))
+          return true;
+ 
+-      /* The drawable is referenced once by apple_glx_surface_create. */
++      /* apple_glx_surface_create() takes two references: one for the context and one for the surface itself. */
+ 
+       /*
+-       * FIXME: We actually need 2 references to prevent premature surface 
+-       * destruction.  The problem is that the surface gets destroyed in 
+-       * the case of the context being reused for another window, and
+-       * we then lose the surface contents.  Wait for destruction of a
+-       * window to destroy a surface.
+-       *
+-       * Note: this may leave around surfaces we don't want around, if
+-       * say we are using X for raster drawing after OpenGL rendering, 
+-       * but it will be compatible with the old libGL's behavior.
++       * The surface keeps its own reference, so it survives when the context moves to another window.  This may leave
++       * surfaces that nothing uses, say when an application draws with X after OpenGL rendering.  This matches the
++       * behavior of the old libGL.
+        *
+        * Someday the X11 and OpenGL rendering must be unified at some
+-       * layer.  I suspect we can do that via shared memory and 
++       * layer.  I suspect we can do that via shared memory and
+        * multiple threads in the X server (1 for each context created
+-       * by a client).  This would also allow users to render from 
++       * by a client).  This would also allow users to render from
+        * multiple clients to the same OpenGL surface.  In fact it could
+        * all be OpenGL.
+-       *
+        */
+-      newagd->reference(newagd);
+ 
+       /* Save the new drawable with the context structure. */
+       ac->drawable = newagd;
+@@ -471,8 +474,6 @@ apple_glx_make_current_context(Display * dpy, void *oldptr, void *ptr,
+    assert(NULL != ac->context_obj);
+    assert(NULL != ac->drawable);
+ 
+-   ac->thread_id = pthread_self();
+-
+    /* This will be set if the pending_destroy code indicates it should be: */
+    ac->last_surface_window = None;
+ 
+@@ -552,12 +553,12 @@ apple_glx_copy_context(void *currentptr, void *srcptr, void *destptr,
+    return false;
+ }
+ 
+-/* 
+- * The value returned is the total number of contexts set to update. 
+- * It's meant for debugging/introspection.
++/*
++ * Called by the notify handler with the display lock held, so this only marks affected contexts for a deferred update.
++ * Returns the number of contexts marked, for debugging/introspection.
+  */
+ int
+-apple_glx_context_surface_changed(unsigned int uid, pthread_t caller)
++apple_glx_context_surface_changed(unsigned int uid)
+ {
+    struct apple_glx_context *ac;
+    int updated = 0;
+@@ -567,21 +568,8 @@ apple_glx_context_surface_changed(unsigned int uid, pthread_t caller)
+    for (ac = context_list; ac; ac = ac->next) {
+       if (ac->drawable && APPLE_GLX_DRAWABLE_SURFACE == ac->drawable->type
+           && ac->drawable->types.surface.uid == uid) {
+-
+-         if (caller == ac->thread_id) {
+-            apple_glx_log_debug("caller is the same thread for uid %u",
+-                                 uid);
+-
+-            /* Workarounds for macOS 26 bugs: SkyLight moves the surface to the window bottom after an update
+-             * (https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523) and ignores the shape of the surface
+-             * (https://github.com/XQuartz/XQuartz/issues/505).
+-             */
+-            apple_glx_surface_update_context(&ac->drawable->types.surface, ac->context_obj, true);
+-         }
+-         else {
+-            ac->need_update = true;
+-            ++updated;
+-         }
++         atomic_store_explicit(&ac->need_update, true, memory_order_relaxed);
++         ++updated;
+       }
+    }
+ 
+@@ -590,6 +578,37 @@ apple_glx_context_surface_changed(unsigned int uid, pthread_t caller)
+    return updated;
+ }
+ 
++/* Reap any surfaces destroyed by the server, then apply any surface update deferred by the notify handler.  Must be
++ * called on the thread using the context.
++ */
++void
++apple_glx_context_apply_update(void *ptr)
++{
++   struct apple_glx_context *ac = ptr;
++
++   apple_glx_surface_reap_destroyed();
++
++   /* Clear the flag before updating so a notification arriving mid-update sets it again. */
++   if (!atomic_exchange_explicit(&ac->need_update, false, memory_order_relaxed))
++      return;
++
++   /* The server already destroyed the surface, so there is nothing left to update. */
++   if (ac->drawable && APPLE_GLX_DRAWABLE_SURFACE == ac->drawable->type
++       && atomic_load_explicit(&ac->drawable->types.surface.pending_destroy, memory_order_acquire))
++      return;
++
++   /* Workarounds for macOS 26 bugs: SkyLight moves the surface to the window bottom after an update
++    * (https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523) and ignores the shape of the surface
++    * (https://github.com/XQuartz/XQuartz/issues/505).
++    */
++   if (ac->drawable && APPLE_GLX_DRAWABLE_SURFACE == ac->drawable->type)
++      apple_glx_surface_update_context(&ac->drawable->types.surface, ac->context_obj);
++   else
++      xp_update_gl_context(ac->context_obj);
++
++   apple_glx_log_debug("%s: updating context %p", __func__, ptr);
++}
++
+ void
+ apple_glx_context_update(Display * dpy, void *ptr)
+ {
+@@ -611,22 +630,10 @@ apple_glx_context_update(Display * dpy, void *ptr)
+          apple_glx_log_debug("%s: surface recreation succeeded", __func__);
+    }
+ 
+-   if (ac->need_update) {
+-      /* Workarounds for macOS 26 bugs: SkyLight moves the surface to the window bottom after an update
+-       * (https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523) and ignores the shape of the surface
+-       * (https://github.com/XQuartz/XQuartz/issues/505).
+-       */
+-      if (ac->drawable && APPLE_GLX_DRAWABLE_SURFACE == ac->drawable->type)
+-         apple_glx_surface_update_context(&ac->drawable->types.surface, ac->context_obj, false);
+-      else
+-         xp_update_gl_context(ac->context_obj);
+-      ac->need_update = false;
+-
+-      apple_glx_log_debug("%s: updating context %p", __func__, ptr);
+-   }
++   apple_glx_context_apply_update(ac);
+ 
+    if (ac->drawable && APPLE_GLX_DRAWABLE_SURFACE == ac->drawable->type
+-       && ac->drawable->types.surface.pending_destroy) {
++       && atomic_load_explicit(&ac->drawable->types.surface.pending_destroy, memory_order_acquire)) {
+       apple_glx_log_debug("%s: clearing drawable %p", __func__, ptr);
+       apple_cgl.clear_drawable(ac->context_obj);
+ 
+diff --git a/src/glx/apple/apple_glx_context.h b/src/glx/apple/apple_glx_context.h
+index 508abc372f9..70db65f6467 100644
+--- a/src/glx/apple/apple_glx_context.h
++++ b/src/glx/apple/apple_glx_context.h
+@@ -39,6 +39,7 @@
+ #undef glTexImage2D
+ #undef glTexImage3D
+ 
++#include <stdatomic.h>
+ #include <stdbool.h>
+ #include <X11/Xlib.h>
+ #include <GL/glx.h>
+@@ -53,11 +54,10 @@ struct apple_glx_context
+    CGLContextObj context_obj;
+    CGLPixelFormatObj pixel_format_obj;
+    struct apple_glx_drawable *drawable;
+-   pthread_t thread_id;
+    int screen;
+    bool double_buffered;
+    bool uses_stereo;
+-   bool need_update;
++   atomic_bool need_update;
+    bool is_current;             /* True if the context is current in some thread. */
+    bool made_current;           /* True if the context has ever been made current. */
+ 
+@@ -89,9 +89,10 @@ bool apple_glx_copy_context(void *currentptr, void *srcptr, void *destptr,
+                             unsigned long mask, int *errorptr,
+                             bool * x11errorptr);
+ 
+-int apple_glx_context_surface_changed(unsigned int uid, pthread_t caller);
++int apple_glx_context_surface_changed(unsigned int uid);
+ 
+ void apple_glx_context_update(Display * dpy, void *ptr);
++void apple_glx_context_apply_update(void *ptr);
+ 
+ bool apple_glx_context_uses_stereo(void *ptr);
+ 
+diff --git a/src/glx/apple/apple_glx_drawable.c b/src/glx/apple/apple_glx_drawable.c
+index f749f447c9d..9c964aedfe2 100644
+--- a/src/glx/apple/apple_glx_drawable.c
++++ b/src/glx/apple/apple_glx_drawable.c
+@@ -337,6 +337,9 @@ apple_glx_drawable_create(Display * dpy,
+    d->reference(d);
+    d->lock(d);
+ 
++   if (APPLE_GLX_DRAWABLE_SURFACE == d->type)
++      d->types.surface.creating = true;
++
+    link_tail(d);
+ 
+    apple_glx_log_debug("%s: new drawable %p", __func__, (void *) d);
+@@ -346,7 +349,7 @@ apple_glx_drawable_create(Display * dpy,
+    return false;
+ }
+ 
+-static int error_count = 0;
++static atomic_int error_count = 0;
+ 
+ static int
+ error_handler(Display * dpy, XErrorEvent * err)
+@@ -523,27 +526,81 @@ apple_glx_drawable_destroy_by_type(Display * dpy,
+    return false;
+ }
+ 
+-struct apple_glx_drawable *
+-apple_glx_drawable_find_by_uid(unsigned int uid, int flags)
++/* Number of surfaces with destroy_deferred set, allowing reaping to skip scanning the list when none are pending. */
++static atomic_uint deferred_count;
++
++bool
++apple_glx_drawable_has_deferred_surface(void)
++{
++   return atomic_load_explicit(&deferred_count, memory_order_relaxed) != 0;
++}
++
++/*
++ * The drawables list lock keeps the drawable alive, so neither a reference nor the drawable lock is needed.  A thread
++ * creating a surface holds the drawable lock while waiting for the display lock, and the notify handler already holds
++ * the display lock.
++ */
++static void
++defer_surface_destroy(struct apple_glx_drawable *d)
++{
++   atomic_fetch_add_explicit(&deferred_count, 1, memory_order_relaxed);
++   d->types.surface.destroy_deferred = true;
++}
++
++void
++apple_glx_drawable_surface_destroyed(unsigned int uid)
+ {
+    struct apple_glx_drawable *d;
+ 
+    lock_drawables_list();
+ 
+    for (d = drawables_list; d; d = d->next) {
+-      /* Only surfaces have a uid. */
+       if (APPLE_GLX_DRAWABLE_SURFACE == d->type) {
+-         if (d->types.surface.uid == uid) {
+-            if (flags & APPLE_GLX_DRAWABLE_REFERENCE)
+-               d->reference(d);
++         unsigned int d_uid = atomic_load_explicit(&d->types.surface.uid, memory_order_acquire);
++
++         if (d_uid != 0 && d_uid == uid) {
++            /* Ignore duplicate destroy events so the surface's self-reference is only dropped once.  While the surface
++             * is still being created, the creating thread owns its references and will defer destruction once ready.
++             */
++            if (!atomic_exchange_explicit(&d->types.surface.pending_destroy, true, memory_order_acq_rel)
++                && !d->types.surface.creating)
++               defer_surface_destroy(d);
++            break;
++         }
++      }
++   }
+ 
+-            if (flags & APPLE_GLX_DRAWABLE_LOCK)
+-               d->lock(d);
++   unlock_drawables_list();
++}
+ 
+-            unlock_drawables_list();
++void
++apple_glx_drawable_surface_ready(struct apple_glx_drawable *d)
++{
++   lock_drawables_list();
+ 
+-            return d;
+-         }
++   d->types.surface.creating = false;
++
++   if (atomic_load_explicit(&d->types.surface.pending_destroy, memory_order_acquire))
++      defer_surface_destroy(d);
++
++   unlock_drawables_list();
++}
++
++struct apple_glx_drawable *
++apple_glx_drawable_take_deferred_surface(void)
++{
++   struct apple_glx_drawable *d;
++
++   lock_drawables_list();
++
++   for (d = drawables_list; d; d = d->next) {
++      if (APPLE_GLX_DRAWABLE_SURFACE == d->type && d->types.surface.destroy_deferred) {
++         d->types.surface.destroy_deferred = false;
++         atomic_fetch_sub_explicit(&deferred_count, 1, memory_order_relaxed);
++
++         unlock_drawables_list();
++
++         return d;
+       }
+    }
+ 
+diff --git a/src/glx/apple/apple_glx_drawable.h b/src/glx/apple/apple_glx_drawable.h
+index 7c362a1951d..25f6bdfc461 100644
+--- a/src/glx/apple/apple_glx_drawable.h
++++ b/src/glx/apple/apple_glx_drawable.h
+@@ -35,6 +35,7 @@
+ #include "apple_glx_context.h"
+ 
+ #include <pthread.h>
++#include <stdatomic.h>
+ #include <stdbool.h>
+ #include <limits.h>
+ #include <GL/glx.h>
+@@ -62,12 +63,19 @@ struct apple_glx_drawable;
+ struct apple_glx_surface
+ {
+    xp_surface_id surface_id;
+-   unsigned int uid;
++   atomic_uint uid;
+    /* CGS window and surface IDs from the server.  Only the macOS 26 workaround uses them.  See
+     * https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523
+     */
+    unsigned int key[2];
+-   bool pending_destroy;
++   /* Set when the server destroys the surface, or when its creation fails.  The notify handler and the creating
++    * thread write it.  GL threads read it.
++    */
++   atomic_bool pending_destroy;
++   /* Set when a GL thread still has to drop the surface's self-reference.  Protected by the drawables list lock. */
++   bool destroy_deferred;
++   /* True while the creating thread is still initializing the surface.  Protected by the drawables list lock. */
++   bool creating;
+ };
+ 
+ struct apple_glx_pbuffer
+@@ -103,7 +111,7 @@ struct apple_glx_drawable_callbacks
+ struct apple_glx_drawable
+ {
+    Display *display;
+-   int reference_count;
++   atomic_int reference_count;
+    GLXDrawable drawable;
+    int type;                    /* APPLE_GLX_DRAWABLE_* */
+ 
+@@ -182,16 +190,39 @@ struct apple_glx_drawable *apple_glx_drawable_find(GLXDrawable drawable,
+ bool apple_glx_drawable_destroy_by_type(Display * dpy, GLXDrawable drawable,
+                                         int type);
+ 
+-struct apple_glx_drawable *apple_glx_drawable_find_by_uid(unsigned int uid,
+-                                                          int flags);
++/* Mark the surface with the given uid as destroyed by the server.  Safe to call from the notify handler: takes no
++ * drawable lock and makes no window-server calls.
++ */
++void apple_glx_drawable_surface_destroyed(unsigned int uid);
++
++/* Mark a newly created surface as ready.  If the server destroyed the surface during creation, this queues its
++ * deferred destruction.
++ */
++void apple_glx_drawable_surface_ready(struct apple_glx_drawable *d);
++
++/* Return true if any surface has destroy_deferred set.  This takes no lock, so the reaper can skip the list scan. */
++bool apple_glx_drawable_has_deferred_surface(void);
++
++/* Claim one surface with destroy_deferred set, clear the flag, and transfer its self-reference to the caller, or
++ * return NULL if none are pending.
++ */
++struct apple_glx_drawable *apple_glx_drawable_take_deferred_surface(void);
+ 
+ /* Surfaces */
+ 
+ bool apple_glx_surface_create(Display * dpy, int screen, GLXDrawable drawable,
+                               struct apple_glx_drawable **resultptr);
+ 
++/* Mark the surface as destroyed by the server.  Called from the notify handler with the display lock held, so it
++ * makes no window-server calls; apple_glx_surface_reap_destroyed() releases the surface later.
++ */
+ void apple_glx_surface_destroy(unsigned int uid);
+ 
++/* Release any surfaces previously destroyed by the server.  Must be called on a GL thread without holding the display
++ * lock.
++ */
++void apple_glx_surface_reap_destroyed(void);
++
+ /* Workaround for a macOS 26 regression.  See https://gitlab.freedesktop.org/mesa/mesa/-/work_items/16523
+  *
+  * SkyLight places the surface at the window bottom after each CGLUpdateContext().  This function moves the surface to
+@@ -201,9 +232,9 @@ void apple_glx_surface_destroy(unsigned int uid);
+ void apple_glx_surface_fix_position(const struct apple_glx_surface *s, CGLContextObj context_obj);
+ 
+ /* Call xp_update_gl_context(), mask the surface layer with the visible region of the window, and call
+- * apple_glx_surface_fix_position().  Set in_handler when the caller holds the display lock: the mask is then set later.
++ * apple_glx_surface_fix_position().
+  */
+-void apple_glx_surface_update_context(const struct apple_glx_surface *s, CGLContextObj context_obj, bool in_handler);
++void apple_glx_surface_update_context(const struct apple_glx_surface *s, CGLContextObj context_obj);
+ 
+ /* Pbuffers */
+ 
+diff --git a/src/glx/apple/apple_glx_surface.c b/src/glx/apple/apple_glx_surface.c
+index 6f637252209..e28a6d2c34a 100644
+--- a/src/glx/apple/apple_glx_surface.c
++++ b/src/glx/apple/apple_glx_surface.c
+@@ -106,12 +106,12 @@ apple_glx_surface_fix_position(const struct apple_glx_surface *s, CGLContextObj
+ }
+ 
+ void
+-apple_glx_surface_update_context(const struct apple_glx_surface *s, CGLContextObj context_obj, bool in_handler)
++apple_glx_surface_update_context(const struct apple_glx_surface *s, CGLContextObj context_obj)
+ {
+    void *token = apple_glx_surface_mask_begin();
+ 
+    xp_update_gl_context(context_obj);
+-   apple_glx_surface_mask_end(s->uid, token, in_handler);
++   apple_glx_surface_mask_end(s->uid, token);
+ 
+    /* Mask the layer before the flush in apple_glx_surface_fix_position() shows the frame. */
+    apple_glx_surface_fix_position(s, context_obj);
+@@ -132,7 +132,7 @@ surface_make_current(struct apple_glx_context *ac,
+ 
+    token = apple_glx_surface_mask_begin();
+    error = xp_attach_gl_context(ac->context_obj, s->surface_id);
+-   apple_glx_surface_mask_end(s->uid, token, false);
++   apple_glx_surface_mask_end(s->uid, token);
+ 
+    if (error) {
+       fprintf(stderr, "error: xp_attach_gl_context returned: %d\n", error);
+@@ -165,20 +165,22 @@ surface_destroy(Display * dpy, struct apple_glx_drawable *d)
+ 
+    apple_glx_log_debug("%s: s->surface_id %u", __func__, s->surface_id);
+ 
+-   apple_glx_surface_mask_forget(s->uid);
++   if (s->uid != 0)
++      apple_glx_surface_mask_forget(s->uid);
+ 
+-   xp_error error = xp_destroy_surface(s->surface_id);
++   if (s->surface_id != 0) {
++      xp_error error = xp_destroy_surface(s->surface_id);
+ 
+-   if (error) {
+-      fprintf(stderr, "xp_destroy_surface error: %d\n", (int) error);
++      if (error) {
++         fprintf(stderr, "xp_destroy_surface error: %d\n", (int) error);
++      }
+    }
+ 
+-   /* 
+-    * Check if this surface destroy came from the surface being destroyed
+-    * on the server.  If s->pending_destroy is true, then it did, and 
+-    * we don't want to try to destroy the surface on the server.
++   /*
++    * If s->pending_destroy is set, the server destroyed the surface, or the creation failed and the server has no
++    * surface.  Do not destroy the surface on the server again.
+     */
+-   if (!s->pending_destroy) {
++   if (s->uid != 0 && !atomic_load_explicit(&s->pending_destroy, memory_order_acquire)) {
+       /*
+        * Warning: this causes other routines to be called (potentially)
+        * from surface_notify_handler.  It's probably best to not have
+@@ -198,6 +200,7 @@ create_surface(Display * dpy, int screen, struct apple_glx_drawable *d)
+ {
+    struct apple_glx_surface *s = &d->types.surface;
+    unsigned int key[2];
++   unsigned int uid;
+    xp_client_id id;
+ 
+    id = apple_glx_get_client_id();
+@@ -206,17 +209,17 @@ create_surface(Display * dpy, int screen, struct apple_glx_drawable *d)
+ 
+    assert(None != d->drawable);
+ 
+-   s->pending_destroy = false;
+-
+-   if (XAppleDRICreateSurface(dpy, screen, d->drawable, id, key, &s->uid)) {
++   if (XAppleDRICreateSurface(dpy, screen, d->drawable, id, key, &uid)) {
+       xp_error error;
+ 
+-      apple_glx_surface_mask_register(s->uid);
++      atomic_store_explicit(&s->uid, uid, memory_order_release);
++      apple_glx_surface_mask_register(uid);
+ 
+       error = xp_import_surface(key, &s->surface_id);
+ 
+       if (error) {
+          fprintf(stderr, "error: xp_import_surface returned: %d\n", error);
++         XAppleDRIDestroySurface(dpy, screen, d->drawable);
+          return true;
+       }
+ 
+@@ -224,7 +227,7 @@ create_surface(Display * dpy, int screen, struct apple_glx_drawable *d)
+       s->key[1] = key[1];
+ 
+       apple_glx_log_debug("%s: created a surface for drawable 0x%lx with uid %u",
+-                          __func__, d->drawable, s->uid);
++                          __func__, d->drawable, uid);
+       return false;             /*success */
+    }
+ 
+@@ -245,54 +248,54 @@ apple_glx_surface_create(Display * dpy, int screen,
+ 
+    /* apple_glx_drawable_create creates a locked and referenced object. */
+ 
++   /* The surface holds a second reference on itself, so that it outlives the contexts bound to it.  Take this
++    * reference before apple_glx_drawable_surface_ready(), because a deferred destroy can drop it as soon as the
++    * surface is ready.
++    */
++   d->reference(d);
++
+    if (create_surface(dpy, screen, d)) {
++      /* Mark destroyed before unlocking so any concurrent lookup rejects this failed surface. */
++      atomic_store_explicit(&d->types.surface.pending_destroy, true, memory_order_release);
+       d->unlock(d);
+       d->destroy(d);
++      d->destroy(d);
+       return true;
+    }
+ 
+    *resultptr = d;
+ 
++   /* Drop the drawable lock first: apple_glx_drawable_surface_ready() takes the drawables list lock. */
+    d->unlock(d);
+ 
++   apple_glx_drawable_surface_ready(d);
++
+    return false;
+ }
+ 
+ /*
+- * All surfaces are reference counted, and surfaces are only created
+- * when the window is made current.  When all contexts no longer reference
+- * a surface drawable the apple_glx_drawable gets destroyed, and thus
+- * its surface is destroyed.  
+- *
+- * However we can make the destruction occur a bit sooner by setting
+- * pending_destroy, which is then checked for in glViewport by
+- * apple_glx_context_update.
++ * Called by the notify handler with the display lock held, so this only marks the surface.  A GL thread later drops
++ * the surface's self-reference in apple_glx_surface_reap_destroyed(), and any context still bound to the surface
++ * drops its own reference in apple_glx_context_update() upon seeing pending_destroy.
+  */
+ void
+ apple_glx_surface_destroy(unsigned int uid)
+ {
+-   struct apple_glx_drawable *d;
++   apple_glx_drawable_surface_destroyed(uid);
++}
+ 
+-   d = apple_glx_drawable_find_by_uid(uid, APPLE_GLX_DRAWABLE_REFERENCE
+-                                      | APPLE_GLX_DRAWABLE_LOCK);
++void
++apple_glx_surface_reap_destroyed(void)
++{
++   struct apple_glx_drawable *d;
+ 
+-   if (d) {
+-      d->types.surface.pending_destroy = true;
+-      d->release(d);
++   if (!apple_glx_drawable_has_deferred_surface())
++      return;
+ 
+-      /* 
+-       * We release 2 references to the surface.  One was acquired by
+-       * the find, and the other was leftover from a context, or 
+-       * the surface being displayed, so the destroy() will decrease it
+-       * once more.
+-       *
+-       * If the surface is in a context, it will take one d->destroy(d);
+-       * to actually destroy it when the pending_destroy is processed
+-       * by a glViewport callback (see apple_glx_context_update()).
++   while ((d = apple_glx_drawable_take_deferred_surface())) {
++      /* Drop the surface's self-reference.  Any context still bound to the surface keeps it alive via its own
++       * reference.
+        */
+-      if (!d->destroy(d)) {
+-          /* apple_glx_drawable_find_by_uid returns a locked drawable */
+-          d->unlock(d);
+-      }
++      d->destroy(d);
+    }
+ }
+diff --git a/src/glx/apple/apple_glx_surface_mask.h b/src/glx/apple/apple_glx_surface_mask.h
+index df6d05f1f80..2e4b6d085e7 100644
+--- a/src/glx/apple/apple_glx_surface_mask.h
++++ b/src/glx/apple/apple_glx_surface_mask.h
+@@ -31,10 +31,9 @@ bool apple_glx_surface_mask_set_shape(unsigned int uid, unsigned int width, unsi
+ void apple_glx_surface_mask_forget(unsigned int uid);
+ 
+ /* Put begin before and end after each call that binds a surface, on the same thread.  end finds the layer of the
+- * surface and masks it.  No Xlib call can come between them.  Set in_handler when the caller holds the display lock:
+- * end then masks later, on another thread.
++ * surface and masks it.  No Xlib call can come between them.
+  */
+ void *apple_glx_surface_mask_begin(void);
+-void apple_glx_surface_mask_end(unsigned int uid, void *token, bool in_handler);
++void apple_glx_surface_mask_end(unsigned int uid, void *token);
+ 
+ #endif
+diff --git a/src/glx/apple/apple_glx_surface_mask.m b/src/glx/apple/apple_glx_surface_mask.m
+index 5f92456d49b..5a926f7c38a 100644
+--- a/src/glx/apple/apple_glx_surface_mask.m
++++ b/src/glx/apple/apple_glx_surface_mask.m
+@@ -63,7 +63,7 @@ - (CALayer *)layer;
+    struct mask_region region;
+ };
+ 
+-/* Lock order: the display lock, context_lock, layer_lock, mask_lock.
++/* Lock order: the display lock -> mask_lock; layer_lock -> mask_lock; apply_queue -> mask_lock.
+  * layer_lock keeps a bind on another thread out of the layer diff in end.
+  * mask_lock guards the entries and the ring.  No other lock is taken and no object is freed while it is held.
+  * apply_queue runs every apply_mask, so its order is the order of the commits.  The queue takes mask_lock and no
+@@ -412,10 +412,21 @@ - (CALayer *)layer;
+       region_free(&pending[i]);
+ 
+    if (e != NULL) {
+-      [e->layer release];
+-      [e->masked_layer release];
++      CALayer *layer = e->layer;
++      CALayer *masked_layer = e->masked_layer;
++
+       region_free(&e->region);
+       free(e);
++
++      /* Release layers on apply_queue, so the notify handler runs no Core Animation teardown under the display lock. */
++      if (layer != nil || masked_layer != nil) {
++         dispatch_async(apply_queue, ^{
++            @autoreleasepool {
++               [layer release];
++               [masked_layer release];
++            }
++         });
++      }
+    }
+ }
+ 
+@@ -467,14 +478,13 @@ - (CALayer *)layer;
+    return layers;
+ }
+ 
+-/* Find the layer of uid from the layers before and after the bind.  in_handler is true when the caller runs in the
+- * notify handler, with the display lock held:
++/* Find the layer of uid from the layers before and after the bind:
+  * 1. The one new layer that no other surface tracks.
+  * 2. Else, if the tracked layer is gone, the one untracked layer with the size of the region.
+  * 3. Else the tracked layer.  A rebind and an order-in keep the layer object.
+  */
+ void
+-apple_glx_surface_mask_end(unsigned int uid, void *token, bool in_handler)
++apple_glx_surface_mask_end(unsigned int uid, void *token)
+ {
+    NSSet *before = token;
+    NSMutableSet *after;
+@@ -560,10 +570,7 @@ - (CALayer *)layer;
+    if (missing && !__atomic_exchange_n(&missing_logged, true, __ATOMIC_RELAXED))
+       apple_glx_log_info("%s: no layer found for uid %u", __func__, uid);
+ 
+-   /* The handler holds the display lock, so it must not commit.  The other callers bind on a GL thread, and mask
+-    * before the next frame shows.
+-    */
+-   if (found) {
+-      apply_mask_on_queue(uid, !in_handler);
+-   }
++   /* Callers bind on a GL thread, so apply the mask synchronously before the next frame is shown. */
++   if (found)
++      apply_mask_on_queue(uid, true);
+ }
+-- 
+2.54.0 (Apple Git-156)
+
