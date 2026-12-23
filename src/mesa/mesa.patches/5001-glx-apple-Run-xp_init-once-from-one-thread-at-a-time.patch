@@ -1,0 +1,292 @@
+From 2cbc51c8be900172a1f1ef54d6e67c5416e1b11f Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Mon, 21 Dec 2026 20:24:49 -0800
+Subject: [PATCH 5001/5002] glx/apple: Run xp_init once, from one thread at a
+ time
+
+__glXInitialize() builds the display state without a lock, so every
+thread that makes its first GLX call at the same time reached
+xp_init(). Xplugin does not lock xp_init(), and its assertion in
+_xp_init_service_cg_event_port() aborted the process when two threads
+ran it together.
+
+Move the client id and the Xplugin start into xpcommon.c. One thread
+runs xp_init() under a mutex and caches the id. A later call takes no
+lock. The one-time setup in apple_init_glx() uses its own mutex for
+the same reason.
+
+Closes: https://github.com/XQuartz/XQuartz/issues/560
+Fixes: 1f1928db0015 ("glx: Drop _Xglobal_lock while we create and initialize glx display")
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/47702>
+---
+ src/glx/apple/apple_glx.c         | 51 ++++++++++-----------
+ src/glx/apple/apple_glx.h         |  5 +--
+ src/glx/apple/apple_glx_surface.c |  4 +-
+ src/glx/apple/meson.build         |  2 +
+ src/glx/apple/xpcommon.c          | 74 +++++++++++++++++++++++++++++++
+ src/glx/apple/xpcommon.h          | 25 +++++++++++
+ 6 files changed, 128 insertions(+), 33 deletions(-)
+ create mode 100644 src/glx/apple/xpcommon.c
+ create mode 100644 src/glx/apple/xpcommon.h
+
+diff --git a/src/glx/apple/apple_glx.c b/src/glx/apple/apple_glx.c
+index 92456265d38..1553e766fb5 100644
+--- a/src/glx/apple/apple_glx.c
++++ b/src/glx/apple/apple_glx.c
+@@ -34,20 +34,26 @@
+ #include <stdarg.h>
+ #include <dlfcn.h>
+ #include <pthread.h>
++#include <stdatomic.h>
+ #include <inttypes.h>
+ #include "appledri.h"
+ #include "apple_glx.h"
+ #include "apple_glx_context.h"
+ #include "apple_glx_surface_mask.h"
+ #include "apple_cgl.h"
++#include "xpcommon.h"
+ 
+-static bool initialized = false;
++/* __glXInitialize() creates the display state without a lock, so several threads can run apple_init_glx() for their
++ * first use of GLX at once.  init_lock makes the one-time setup run once.  It is released before any Xlib call.
++ */
++static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
++static atomic_bool initialized = false;
+ static int dri_event_base = 0;
+ 
+ int
+ apple_get_dri_event_base(void)
+ {
+-   if (!initialized) {
++   if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
+       fprintf(stderr,
+               "error: dri_event_base called before apple_init_glx!\n");
+       abort();
+@@ -111,21 +117,6 @@ surface_shape_handler(Display * dpy, unsigned int uid, unsigned int width, unsig
+    return apple_glx_surface_mask_set_shape(uid, width, height, nboxes, boxes) ? True : False;
+ }
+ 
+-xp_client_id
+-apple_glx_get_client_id(void)
+-{
+-   static xp_client_id id;
+-
+-   if (0 == id) {
+-      if ((XP_Success != xp_init(XP_IN_BACKGROUND)) ||
+-          (Success != xp_get_client_id(&id))) {
+-         return 0;
+-      }
+-   }
+-
+-   return id;
+-}
+-
+ /* Return true if an error occurred. */
+ bool
+ apple_init_glx(Display * dpy)
+@@ -139,20 +130,26 @@ apple_init_glx(Display * dpy)
+    if (!XAppleDRIQueryVersion(dpy, &major, &minor, &patch))
+       return true;
+ 
+-   if (!initialized) {
+-      apple_glx_log_init();
++   if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
++      pthread_mutex_lock(&init_lock);
++
++      if (!atomic_load_explicit(&initialized, memory_order_relaxed)) {
++         apple_glx_log_init();
+ 
+-      apple_glx_log_info("Initializing libGL.");
++         apple_glx_log_info("Initializing libGL.");
+ 
+-      apple_cgl_init();
+-      (void) apple_glx_get_client_id();
++         apple_cgl_init();
++         (void) apple_xp_client_id();
+ 
+-      XAppleDRISetSurfaceNotifyHandler(surface_notify_handler);
+-      XAppleDRISetSurfaceShapeHandler(surface_shape_handler);
++         XAppleDRISetSurfaceNotifyHandler(surface_notify_handler);
++         XAppleDRISetSurfaceShapeHandler(surface_shape_handler);
++
++         /* This should really be per display. */
++         dri_event_base = eventBase;
++         atomic_store_explicit(&initialized, true, memory_order_release);
++      }
+ 
+-      /* This should really be per display. */
+-      dri_event_base = eventBase;
+-      initialized = true;
++      pthread_mutex_unlock(&init_lock);
+    }
+ 
+    /* The server sends the visible region of each surface from AppleDRI 1.1 on. */
+diff --git a/src/glx/apple/apple_glx.h b/src/glx/apple/apple_glx.h
+index 1132dd20ab3..4191f49a966 100644
+--- a/src/glx/apple/apple_glx.h
++++ b/src/glx/apple/apple_glx.h
+@@ -34,12 +34,9 @@
+ #include <GL/gl.h>
+ #include <X11/Xlib.h>
+ 
+-#define XP_NO_X_HEADERS
+-#include <Xplugin.h>
+-
+ #include "apple_glx_log.h"
++#include "xpcommon.h"
+ 
+-xp_client_id apple_glx_get_client_id(void);
+ bool apple_glx_os_workarounds_enabled(void);
+ bool apple_init_glx(Display * dpy);
+ void apple_glx_swap_buffers(Display * dpy, void *ptr);
+diff --git a/src/glx/apple/apple_glx_surface.c b/src/glx/apple/apple_glx_surface.c
+index e28a6d2c34a..97da0d2e74e 100644
+--- a/src/glx/apple/apple_glx_surface.c
++++ b/src/glx/apple/apple_glx_surface.c
+@@ -85,7 +85,7 @@ apple_glx_surface_fix_position(const struct apple_glx_surface *s, CGLContextObj
+       if (!apple_glx_os_workarounds_enabled())
+          return;
+ 
+-      cid = apple_glx_get_client_id();
++      cid = apple_xp_client_id();
+       if (cid == 0)
+          return;
+ 
+@@ -203,7 +203,7 @@ create_surface(Display * dpy, int screen, struct apple_glx_drawable *d)
+    unsigned int uid;
+    xp_client_id id;
+ 
+-   id = apple_glx_get_client_id();
++   id = apple_xp_client_id();
+    if (0 == id)
+       return true;
+ 
+diff --git a/src/glx/apple/meson.build b/src/glx/apple/meson.build
+index ed706127d28..85d3c6d92ec 100644
+--- a/src/glx/apple/meson.build
++++ b/src/glx/apple/meson.build
+@@ -28,6 +28,8 @@ files_libappleglx = files(
+   'apple_xgl_api_stereo.c',
+   'apple_xgl_api_viewport.c',
+   'glx_empty.c',
++  'xpcommon.c',
++  'xpcommon.h',
+ )
+ 
+ dep_xplugin = null_dep
+diff --git a/src/glx/apple/xpcommon.c b/src/glx/apple/xpcommon.c
+new file mode 100644
+index 00000000000..955a30338b8
+--- /dev/null
++++ b/src/glx/apple/xpcommon.c
+@@ -0,0 +1,74 @@
++/*
++ * Copyright (c) 2026 Apple Inc.
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdio.h>
++
++#include "xpcommon.h"
++
++/* __glXInitialize() creates the display state without a lock, so several threads can reach the first call at once, and
++ * xp_init() asserts when two threads run it together.  client_id_lock serializes the setup.  The cached id is atomic,
++ * so a call after the setup takes no lock.
++ */
++static pthread_mutex_t client_id_lock = PTHREAD_MUTEX_INITIALIZER;
++static atomic_uint client_id;
++static bool xp_started;         /* Protected by client_id_lock. */
++static bool failure_logged;     /* Protected by client_id_lock. */
++
++static void
++log_failure_once(const char *function, xp_error error)
++{
++   if (failure_logged)
++      return;
++
++   failure_logged = true;
++   fprintf(stderr, "libGL: %s failed: %d\n", function, (int) error);
++}
++
++xp_client_id
++apple_xp_client_id(void)
++{
++   xp_client_id id = atomic_load_explicit(&client_id, memory_order_acquire);
++
++   if (id != 0)
++      return id;
++
++   pthread_mutex_lock(&client_id_lock);
++
++   id = atomic_load_explicit(&client_id, memory_order_relaxed);
++
++   if (id == 0) {
++      xp_error error = XP_Success;
++
++      /* A successful xp_init() is never repeated.  A failed one is tried again, because the window server can be
++       * unavailable for a short time while a session starts.
++       */
++      if (!xp_started) {
++         error = xp_init(XP_IN_BACKGROUND);
++         if (error == XP_Success)
++            xp_started = true;
++         else
++            log_failure_once("xp_init", error);
++      }
++
++      if (xp_started) {
++         error = xp_get_client_id(&id);
++         if (error != XP_Success || id == 0) {
++            if (error == XP_Success)
++               error = XP_BadImplementation;   /* A client never has id 0. */
++            log_failure_once("xp_get_client_id", error);
++            id = 0;
++         } else {
++            atomic_store_explicit(&client_id, id, memory_order_release);
++         }
++      }
++   }
++
++   pthread_mutex_unlock(&client_id_lock);
++
++   return id;
++}
+diff --git a/src/glx/apple/xpcommon.h b/src/glx/apple/xpcommon.h
+new file mode 100644
+index 00000000000..c5d3d378430
+--- /dev/null
++++ b/src/glx/apple/xpcommon.h
+@@ -0,0 +1,25 @@
++/*
++ * Copyright (c) 2026 Apple Inc.
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * The parts of Xplugin that the AppleGL code of libGL shares.
++ */
++
++#ifndef APPLE_XPCOMMON_H
++#define APPLE_XPCOMMON_H
++
++#define XP_NO_X_HEADERS
++#include <Xplugin.h>
++#undef XP_NO_X_HEADERS
++
++/* The client id that the X server knows this process by.  The first call starts Xplugin without a window server
++ * connection to the foreground (XP_IN_BACKGROUND) and asks for the id.  Any thread can call it: xp_init() must not run
++ * on two threads at once, so one thread runs it while the others wait.  The result is cached.  A failure is logged
++ * once and the next call tries again.  The function returns 0 when Xplugin fails, and a caller must treat 0 as an
++ * error.
++ */
++xp_client_id apple_xp_client_id(void);
++
++#endif /* APPLE_XPCOMMON_H */
+-- 
+2.54.0 (Apple Git-156)
+

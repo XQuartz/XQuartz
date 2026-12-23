@@ -1,0 +1,59 @@
+From 81b7480dde3d6a5350f7088bea8c5babf8de77f8 Mon Sep 17 00:00:00 2001
+From: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+Date: Tue, 22 Dec 2026 12:46:40 -0800
+Subject: [PATCH 5002/5002] glx/apple: Create the glapi table once
+
+Several threads can reach _apple_glapi_create_table() at the same time.
+The function stored __applegl_api before it copied and patched the
+table, so a second thread could see the pointer and dispatch through a
+half-filled table. Two threads could also build two tables.
+
+Build the table in a pthread_once() callback. Every caller returns only
+after the table is complete.
+
+Backport-to: 26.3
+Generated-by: LLM
+Signed-off-by: Jeremy Huddleston Sequoia <jeremyhu@apple.com>
+---
+ src/glx/apple/apple_glapi.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/src/glx/apple/apple_glapi.c b/src/glx/apple/apple_glapi.c
+index 008380760ab..d81524af719 100644
+--- a/src/glx/apple/apple_glapi.c
++++ b/src/glx/apple/apple_glapi.c
+@@ -35,6 +35,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdio.h>
++#include <pthread.h>
+ 
+ #include <GL/gl.h>
+ 
+@@ -48,10 +49,9 @@
+ struct _glapi_table * __ogl_framework_api = NULL;
+ struct _glapi_table * __applegl_api = NULL;
+ 
+-static void _apple_glapi_create_table(void) {
+-    if (__applegl_api)
+-        return;
++static pthread_once_t table_once = PTHREAD_ONCE_INIT;
+ 
++static void create_table_once(void) {
+     __ogl_framework_api = _glapi_create_table_from_handle(apple_cgl_get_dl_handle(), "gl");
+     assert(__ogl_framework_api);
+ 
+@@ -66,6 +66,10 @@ static void _apple_glapi_create_table(void) {
+     _glapi_table_patch(__applegl_api, "Viewport", __applegl_glViewport);
+ }
+ 
++static void _apple_glapi_create_table(void) {
++    pthread_once(&table_once, create_table_once);
++}
++
+ void apple_mesa_glapi_set_dispatch(void) {
+     _apple_glapi_create_table();
+     _mesa_glapi_set_dispatch(__applegl_api);
+-- 
+2.54.0 (Apple Git-156)
+
