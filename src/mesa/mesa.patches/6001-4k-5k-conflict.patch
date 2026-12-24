@@ -1,0 +1,13 @@
+diff --git a/src/glx/apple/apple_glx_surface.c b/src/glx/apple/apple_glx_surface.c
+index 0390201fcd5..b1e5af2af33 100644
+--- a/src/glx/apple/apple_glx_surface.c
++++ b/src/glx/apple/apple_glx_surface.c
+@@ -157,7 +157,7 @@ apple_glx_surface_decrement_context_use(struct apple_glx_drawable *d)
+ static bool
+ order_surface(const struct apple_glx_surface *s, CGSOrderOp op)
+ {
+-   xp_client_id cid = apple_glx_get_client_id();
++   xp_client_id cid = apple_xp_client_id();
+ 
+    if (cid == 0)
+       return false;
