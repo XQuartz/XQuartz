@@ -1212,7 +1212,7 @@ ${CC} ${CPPFLAGS} -I../util -I../glad/include ${CFLAGS} -DUSE_X11 -c ../util/gli
 ${CC} ${CPPFLAGS} -I../glad/include ${CFLAGS} -DUSE_X11 -c ../glad/src/gl.c -o glad_gl.o
 ${CC} ${CPPFLAGS} ${CFLAGS} -DUSE_X11 -c glxgears.c
 ${CC} ${LDFLAGS} glxinfo.o glinfo_common.o glad_gl.o -lGL -lX11 -o glxinfo
-${CC} ${LDFLAGS} glxgears.o -lGL -lX11 -o glxgears
+${CC} ${LDFLAGS} glxgears.o -lGL -lX11 -lXext -o glxgears
 
 sudo install -o root -g wheel -m 0755 -d ${DESTDIR}${PREFIX}/bin
 sudo install -o root -g wheel -m 0755 glxinfo ${DESTDIR}${PREFIX}/bin
