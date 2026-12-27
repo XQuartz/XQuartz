@@ -59,6 +59,8 @@ sudo -v
 while true; do sudo -n true; sleep 60; kill -0 "$$" || exit; done 2>/dev/null &
 
 PREFIX=/opt/X11
+# Demos and test programs.  They are installed on the build machine but not shipped (see do_removals).
+DEMOS_PREFIX=/opt/X11demos
 BUILD_TOOLS_PREFIX_STD="/opt/buildX11"
 BUILD_TOOLS_PREFIX_CMAKE="/opt/buildX11-cmake"
 # Vulkan headers and glslang.  This is separate from the MacPorts-managed ${BUILD_TOOLS_PREFIX_STD}.
@@ -328,6 +330,8 @@ do_patches() {
 do_autotools_build() {
     local project_dir="${BASE_DIR}/${1}"
     local config=${2}
+    # do_autotools_build_sub reads install_prefix through bash's dynamic scoping.
+    local install_prefix=${3:-${PREFIX}}
     local variable="ARCHS_${config}"
     local archs=${!variable}
 
@@ -409,7 +413,7 @@ do_autotools_build_sub() {
 
     setup_environment ${config} ${archs} || die "Failed to setup environment"
 
-    ${SCAN_BUILD} ./configure --prefix=${PREFIX} --disable-static --enable-docs --enable-devel-docs --enable-builddocs --with-doxygen --with-xmlto --with-fop $(eval echo $(cat "${confopt_file}")) || die "Could not configure in $(pwd)"
+    ${SCAN_BUILD} ./configure --prefix=${install_prefix} --disable-static --enable-docs --enable-devel-docs --enable-builddocs --with-doxygen --with-xmlto --with-fop $(eval echo $(cat "${confopt_file}")) || die "Could not configure in $(pwd)"
 
     [[ "${SKIP_CLEAN}" == "YES" && "${set}" == "fat" ]] || ${MAKE} clean || die "Unable to make clean in $(pwd)"
 
@@ -418,7 +422,7 @@ do_autotools_build_sub() {
     sudo ${MAKE} install DESTDIR=${DESTDIR}.lipo.${set} || die "Could not make install in $(pwd)"
 
     # Prune the .la files that we don't want
-    sudo rm -f ${DESTDIR}.lipo.${set}${PREFIX}/lib/*.la
+    sudo rm -f ${DESTDIR}.lipo.${set}${install_prefix}/lib/*.la
 }
 
 # Lipo out multiple ${DESTDIR}.<set> into ${DESTDIR}.fat
@@ -474,6 +478,7 @@ do_meson_build() {
     local config=${2}
     # An optional variant builds the same project again with its own options and build directories.
     local variant=${3}
+    local install_prefix=${4:-${PREFIX}}
     local variable="ARCHS_${config}"
     local archs=${!variable}
 
@@ -505,7 +510,7 @@ do_meson_build() {
     for arch in ${archs} ; do
         setup_environment ${config} ${arch} || die "Failed to setup environment"
         local build_dir="build${variant:+.${variant}}.${arch}"
-        meson ${build_dir} -Dprefix=${PREFIX} -Dbuild.pkg_config_path="${PKG_CONFIG_PATH}" $(eval echo $(cat "$(find_confopt_file "${confopt_base}" ${arch})")) --cross-file ${meson_cross_dir}/${arch}-darwin-xquartz || die "Could not configure in $(pwd)"
+        meson ${build_dir} -Dprefix=${install_prefix} -Dbuild.pkg_config_path="${PKG_CONFIG_PATH}" $(eval echo $(cat "$(find_confopt_file "${confopt_base}" ${arch})")) --cross-file ${meson_cross_dir}/${arch}-darwin-xquartz || die "Could not configure in $(pwd)"
         ninja --verbose -C ${build_dir} || die "Failed to compile in $(pwd)"
         sudo DESTDIR="${DESTDIR}.lipo.${arch}" ninja --verbose -C ${build_dir} install || die "Failed to install in $(pwd)"
 
@@ -523,7 +528,7 @@ do_meson_build() {
         fi
 
         # Prune the .la files that we don't want
-        sudo rm -f "${DESTDIR}.lipo.${arch}${PREFIX}/lib"/*.la
+        sudo rm -f "${DESTDIR}.lipo.${arch}${install_prefix}/lib"/*.la
     done
 
     if [ "$(last ${archs})" == "$(first ${archs})" ] ; then
@@ -702,6 +707,9 @@ do_removals() {
 
     # The Vulkan loader installs a vulkan.framework that nothing uses, and it is not signed with our identity
     sudo rm -rf ${DESTDIR}${PREFIX}/loader
+
+    # Don't ship the demos and test programs
+    sudo rm -rf ${DESTDIR}${DEMOS_PREFIX}
 
     # Don't ship llvm or any other build support
     sudo rm -rf ${DESTDIR}/opt/buildX11*
@@ -1204,24 +1212,6 @@ do_meson_build src/mesa/mesa KOSMICKRISP kosmickrisp
 do_meson_build src/mesa/glu LIB
 do_cmake_build src/freeglut LIB
 
-# Manually build glxinfo and glxgears
-setup_environment EXEC ${ARCHS_EXEC}
-cd ${BASE_DIR}/src/mesa/demos/src/xdemos
-${CC} ${CPPFLAGS} -I../util -I../glad/include ${CFLAGS} -DUSE_X11 -c glxinfo.c
-${CC} ${CPPFLAGS} -I../util -I../glad/include ${CFLAGS} -DUSE_X11 -c ../util/glinfo_common.c
-${CC} ${CPPFLAGS} -I../glad/include ${CFLAGS} -DUSE_X11 -c ../glad/src/gl.c -o glad_gl.o
-${CC} ${CPPFLAGS} ${CFLAGS} -DUSE_X11 -c glxgears.c
-${CC} ${LDFLAGS} glxinfo.o glinfo_common.o glad_gl.o -lGL -lX11 -o glxinfo
-${CC} ${LDFLAGS} glxgears.o -lGL -lX11 -lXext -o glxgears
-
-sudo install -o root -g wheel -m 0755 -d ${DESTDIR}${PREFIX}/bin
-sudo install -o root -g wheel -m 0755 glxinfo ${DESTDIR}${PREFIX}/bin
-sudo install -o root -g wheel -m 0755 glxgears ${DESTDIR}${PREFIX}/bin
-
-sudo install -o root -g wheel -m 0755 -d ${PREFIX}/bin
-sudo install -o root -g wheel -m 0755 glxinfo ${PREFIX}/bin
-sudo install -o root -g wheel -m 0755 glxgears ${PREFIX}/bin
-
 do_meson_build src/cairo LIB
 
 do_meson_build src/xkeyboard-config LIB
@@ -1242,15 +1232,24 @@ sudo ln -s Xquartz ${DESTDIR}${PREFIX}/bin/X
 sudo rm -f ${PREFIX}/bin/X
 sudo ln -s Xquartz ${PREFIX}/bin/X
 
-# TODO: Install these into /opt/X11demos and don't ship them
-#do_meson_build src/xorg/app/xdriinfo EXEC
-#do_meson_build src/xorg/test/rendercheck EXEC
-#do_autotools_build src/xorg/test/x11perf EXEC
-#do_autotools_build src/xorg/test/xhiv EXEC
-#do_autotools_build src/xorg/test/xorg-gtest EXEC
-#do_autotools_build src/xorg/test/xorg-integration-tests EXEC
-#do_meson_build src/xorg/test/xts EXEC
-#do_meson_build src/xorg/test/xtsttopng EXEC
+# Test programs.  These install into ${DEMOS_PREFIX} and are not shipped.
+do_meson_build src/xorg/app/xdriinfo EXEC "" ${DEMOS_PREFIX}
+do_meson_build src/xorg/test/rendercheck EXEC "" ${DEMOS_PREFIX}
+do_autotools_build src/xorg/test/x11perf EXEC ${DEMOS_PREFIX}
+#do_autotools_build src/xorg/test/xhiv EXEC ${DEMOS_PREFIX}
+#do_autotools_build src/xorg/test/xorg-gtest EXEC ${DEMOS_PREFIX}
+#do_meson_build src/xorg/test/xorg-integration-tests EXEC ${DEMOS_PREFIX}
+do_meson_build src/xorg/test/xts EXEC "" ${DEMOS_PREFIX}
+do_meson_build src/xorg/test/xtsttopng EXEC "" ${DEMOS_PREFIX}
+do_meson_build src/mesa/demos EXEC "" ${DEMOS_PREFIX}
+
+# glxinfo and glxgears ship in ${PREFIX}/bin.  The rest of the demos stay in ${DEMOS_PREFIX}.
+for prog in glxinfo glxgears ; do
+    sudo install -o root -g wheel -m 0755 -d ${DESTDIR}${PREFIX}/bin
+    sudo install -o root -g wheel -m 0755 ${DESTDIR}${DEMOS_PREFIX}/bin/${prog} ${DESTDIR}${PREFIX}/bin
+    sudo install -o root -g wheel -m 0755 -d ${PREFIX}/bin
+    sudo install -o root -g wheel -m 0755 ${DESTDIR}${DEMOS_PREFIX}/bin/${prog} ${PREFIX}/bin
+done
 
 do_removals
 
