@@ -51,6 +51,125 @@
 #
 # To update a submodule to a newer version, just checkout the appropriate
 # branch in the submodule and then commit the changed hash at the top level.
+#
+# KosmicKrisp needs the macOS 26 SDK (Metal 4).  A build machine with an older SDK cannot build it, so a machine
+# with a newer SDK builds the KosmicKrisp content into a tarball (--kk), and the primary build machine installs that
+# tarball (--using-kk).  Both machines need the same checkout.
+
+usage() {
+    cat <<EOF
+Usage: ${0} [options]
+
+  --ship                       Build a shipping package.  Sign, notarize and upload without prompting.  Without this
+                               option, the script stops before it strips and signs the content.
+  --project <project subpath>  Build only this project, for example src/mesa/mesa.  Repeat the option to build
+                               more than one project.
+  --resume-project <project subpath>
+                               Skip all projects before this one.
+  --kk <tarball>               Build the KosmicKrisp content into this tarball.  This needs the macOS 26 SDK or newer.
+                               The default is KosmicKrisp-DSTROOT.tar.bz2 in the build directory when the SDK is
+                               macOS 26 or newer.
+  --using-kk <tarball>         Install the KosmicKrisp content from this tarball, which a machine with a newer SDK
+                               built, and do not build KosmicKrisp.  The default is KosmicKrisp-DSTROOT.tar.bz2 in the
+                               build directory when the SDK is older than macOS 26.  The tarball must exist then.
+  --skip-kk                    Do not build or install KosmicKrisp.  Use this on a machine with an older SDK that has
+                               no tarball.  The package then has no KosmicKrisp Vulkan driver, so this cannot be used
+                               with --ship.
+EOF
+}
+
+option_die() {
+    echo "${@}" >&2
+    usage >&2
+    exit 2
+}
+
+SHIP=NO
+SKIP_KK=NO
+PROJECTS=""
+RESUME_PROJECT=""
+RESUME_REACHED=NO
+KK_TARBALL_OUT=""
+KK_TARBALL_IN=""
+
+while [ $# -gt 0 ] ; do
+    case "${1}" in
+    --ship)
+        SHIP=YES
+        ;;
+    --skip-kk)
+        SKIP_KK=YES
+        ;;
+    --project|--resume-project|--kk|--using-kk)
+        [ $# -ge 2 ] || option_die "${1} needs an argument"
+        case "${1}" in
+        --project)
+            PROJECTS="${PROJECTS} ${2%/}"
+            ;;
+        --resume-project)
+            [ -z "${RESUME_PROJECT}" ] || option_die "--resume-project can be given only once"
+            RESUME_PROJECT="${2%/}"
+            ;;
+        --kk)
+            KK_TARBALL_OUT="${2}"
+            ;;
+        --using-kk)
+            KK_TARBALL_IN="${2}"
+            ;;
+        esac
+        shift
+        ;;
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        option_die "Unknown option: ${1}"
+        ;;
+    esac
+    shift
+done
+
+# A project name that nothing builds would otherwise select nothing and report success after a long run.
+for project in ${PROJECTS} ${RESUME_PROJECT} ; do
+    if [ "${project}" != "src/Sparkle" ] && \
+       ! grep -Eq "^do_(meson|autotools|cmake)_build ${project} " "${0}" ; then
+        option_die "Unknown project: ${project}"
+    fi
+done
+
+[ -z "${KK_TARBALL_OUT}" -o -z "${KK_TARBALL_IN}" ] || option_die "--kk and --using-kk cannot be used together"
+if [ "${SKIP_KK}" == "YES" -a -n "${KK_TARBALL_OUT}${KK_TARBALL_IN}" ] ; then
+    option_die "--skip-kk cannot be used with --kk or --using-kk"
+fi
+if [ "${SHIP}" == "YES" -a "${SKIP_KK}" == "YES" ] ; then
+    option_die "--ship cannot be used with --skip-kk, because a shipping package needs KosmicKrisp"
+fi
+
+SDK_VERSION=$(xcrun --sdk macosx --show-sdk-version) || option_die "Could not find the SDK version"
+SDK_MAJOR_VERSION=${SDK_VERSION%%.*}
+KK_TARBALL_DEFAULT="$(pwd)/KosmicKrisp-DSTROOT.tar.bz2"
+
+if [ "${SKIP_KK}" == "YES" ] ; then
+    echo "Skipping KosmicKrisp."
+elif [ "${SDK_MAJOR_VERSION}" -ge 26 ] ; then
+    # Build KosmicKrisp here and keep its content for the machines with an older SDK, unless a tarball is given.
+    if [ -z "${KK_TARBALL_IN}" ] ; then
+        KK_TARBALL_OUT="${KK_TARBALL_OUT:-${KK_TARBALL_DEFAULT}}"
+    fi
+else
+    if [ -n "${KK_TARBALL_OUT}" ] ; then
+        option_die "--kk needs the macOS 26 SDK or newer, and this machine has the macOS ${SDK_VERSION} SDK"
+    fi
+    KK_TARBALL_IN="${KK_TARBALL_IN:-${KK_TARBALL_DEFAULT}}"
+fi
+
+if [ -n "${KK_TARBALL_IN}" -a ! -f "${KK_TARBALL_IN}" ] ; then
+    echo "The KosmicKrisp tarball ${KK_TARBALL_IN} does not exist." >&2
+    echo "The macOS ${SDK_VERSION} SDK cannot build KosmicKrisp.  Build it with --kk on a machine with the" >&2
+    echo "macOS 26 SDK or newer, copy the tarball here, and pass it with --using-kk.  Or pass --skip-kk." >&2
+    exit 2
+fi
 
 # Ask for sudo upfront
 sudo -v
@@ -154,6 +273,7 @@ if [ -d "${SDKROOT_i386}" -a -d "${XCODE_i386}" ] ; then
 else
     STRIP="/usr/bin/strip"
     echo "This build will not be distributable due to lack of i386 support."
+    [ "${SHIP}" != "YES" ] || die "--ship needs i386 support, because this build would not be distributable."
 fi
 
 DEBUG_CFLAGS="-g3 -gdwarf-2"
@@ -228,6 +348,20 @@ remove() {
         fi
     done
     echo "${result}"
+}
+
+# Whether to build the project at this subpath, as selected by --project and --resume-project.  A skipped project
+# returns false.  Call it for a step in the order of the steps, because --resume-project selects the steps that follow
+# the first call for its project.
+selected() {
+    local project=${1%/}
+
+    if [ -n "${RESUME_PROJECT}" -a "${RESUME_REACHED}" != "YES" ] ; then
+        [ "${project}" == "${RESUME_PROJECT}" ] || return 1
+        RESUME_REACHED=YES
+    fi
+
+    [ -z "${PROJECTS}" ] || has "${project}" ${PROJECTS}
 }
 
 # Look for <project_dir>.confopt.<arch> first, falling back to <project_dir>.confopt,
@@ -328,6 +462,8 @@ do_patches() {
 #   SKIP_CLEAN can be set to YES
 #   SKIP_AUTORECONF can be set to YES
 do_autotools_build() {
+    selected "${1}" || return 0
+
     local project_dir="${BASE_DIR}/${1}"
     local config=${2}
     # do_autotools_build_sub reads install_prefix through bash's dynamic scoping.
@@ -474,6 +610,8 @@ do_lipo() {
 }
 
 do_meson_build() {
+    selected "${1}" || return 0
+
     local project_dir="${BASE_DIR}/${1}"
     local config=${2}
     # An optional variant builds the same project again with its own options and build directories.
@@ -552,6 +690,8 @@ do_meson_build() {
 }
 
 do_cmake_build() {
+    selected "${1}" || return 0
+
     local project_dir="${BASE_DIR}/${1}"
     local config=${2}
     local source_subdir="${3:-.}"
@@ -619,6 +759,38 @@ do_cmake_build() {
     sudo rm -rf "${DESTDIR}".lipo.*
 
     export PATH="${PREFIX}/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+}
+
+# Install the KosmicKrisp Vulkan driver.  Its build content goes to its own root, so a tarball of it can serve a build
+# machine that cannot build KosmicKrisp.  A machine with an older SDK installs the tarball of a newer machine instead.
+do_kosmickrisp() {
+    local kk_root="${PRODUCTS_DIR}/KosmicKrisp.dest"
+    local saved_destdir="${DESTDIR}"
+
+    [ "${SKIP_KK}" != "YES" ] || return 0
+    selected src/mesa/mesa || return 0
+
+    sudo rm -rf "${kk_root}"
+
+    if [ -n "${KK_TARBALL_IN}" ] ; then
+        sudo mkdir -p "${kk_root}"
+        sudo tar -xpf "${KK_TARBALL_IN}" -C "${kk_root}" || die "Could not extract ${KK_TARBALL_IN}"
+        sudo ditto "${kk_root}" /
+    else
+        DESTDIR="${kk_root}"
+        do_meson_build src/mesa/mesa KOSMICKRISP kosmickrisp
+        DESTDIR="${saved_destdir}"
+    fi
+
+    sudo ditto "${kk_root}" "${DESTDIR}"
+
+    if [ -n "${KK_TARBALL_OUT}" ] ; then
+        sudo tar -cjf "${KK_TARBALL_OUT}" -C "${kk_root}" . || die "Could not create ${KK_TARBALL_OUT}"
+        sudo chown "$(id -u):$(id -g)" "${KK_TARBALL_OUT}"
+        echo "Built the KosmicKrisp tarball ${KK_TARBALL_OUT}"
+    fi
+
+    sudo rm -rf "${kk_root}"
 }
 
 do_checks() {
@@ -944,37 +1116,43 @@ fi
 do_cmake_build src/llvm-project LLVM llvm
 
 # Build Sparkle
-cd ${BASE_DIR}/src/Sparkle
-do_patches ${BASE_DIR}/src/Sparkle.patches
-xcodebuild install -configuration Release \
-    ARCHS="${ARCHS_EXEC}" \
-    DSTROOT="${DESTDIR}.Sparkle" \
-    INSTALL_PATH="${APPLICATION_PATH}/XQuartz.app/Contents/Frameworks" \
-    DYLIB_INSTALL_NAME_BASE="@executable_path/../Frameworks" \
-    MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
-    DEAD_CODE_STRIPPING=NO \
-    GCC_GENERATE_DEBUGGING_SYMBOLS=YES
+if selected src/Sparkle ; then
+    cd ${BASE_DIR}/src/Sparkle
+    do_patches ${BASE_DIR}/src/Sparkle.patches
+    xcodebuild install -configuration Release \
+        ARCHS="${ARCHS_EXEC}" \
+        DSTROOT="${DESTDIR}.Sparkle" \
+        INSTALL_PATH="${APPLICATION_PATH}/XQuartz.app/Contents/Frameworks" \
+        DYLIB_INSTALL_NAME_BASE="@executable_path/../Frameworks" \
+        MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
+        DEAD_CODE_STRIPPING=NO \
+        GCC_GENERATE_DEBUGGING_SYMBOLS=YES
 
-sudo ditto ${DESTDIR}.Sparkle ${DESTDIR}
+    sudo ditto ${DESTDIR}.Sparkle ${DESTDIR}
 
-# Handle flattened nibs
-# ditto: //Applications/Utilities/XQuartz.app/Contents/Frameworks/Sparkle.framework/Versions/A/Resources/Base.lproj/SUAutomaticUpdateAlert.nib: Is a directory
-# ditto: //Applications/Utilities/XQuartz.app/Contents/Frameworks/Sparkle.framework/Versions/A/Resources/Base.lproj/SUUpdateAlert.nib: Is a directory
-# ditto: //Applications/Utilities/XQuartz.app/Contents/Frameworks/Sparkle.framework/Versions/A/Resources/Autoupdate.app/Contents/Resources/SUStatus.nib: Is a directory
-# ditto: //Applications/Utilities/XQuartz.app/Contents/Frameworks/Sparkle.framework/Versions/A/Resources/SUStatus.nib: Is a directory
-sudo rm -rf /Applications/Utilities/XQuartz.app/Contents/Frameworks/Sparkle.framework
-sudo ditto ${DESTDIR}.Sparkle /
+    # Handle flattened nibs
+    # ditto: //Applications/Utilities/XQuartz.app/Contents/Frameworks/Sparkle.framework/Versions/A/Resources/Base.lproj/SUAutomaticUpdateAlert.nib: Is a directory
+    # ditto: //Applications/Utilities/XQuartz.app/Contents/Frameworks/Sparkle.framework/Versions/A/Resources/Base.lproj/SUUpdateAlert.nib: Is a directory
+    # ditto: //Applications/Utilities/XQuartz.app/Contents/Frameworks/Sparkle.framework/Versions/A/Resources/Autoupdate.app/Contents/Resources/SUStatus.nib: Is a directory
+    # ditto: //Applications/Utilities/XQuartz.app/Contents/Frameworks/Sparkle.framework/Versions/A/Resources/SUStatus.nib: Is a directory
+    sudo rm -rf /Applications/Utilities/XQuartz.app/Contents/Frameworks/Sparkle.framework
+    sudo ditto ${DESTDIR}.Sparkle /
+fi
 
 # Bincompat versions of libpng
 do_autotools_build src/libpng/libpng12 LIB_BINCOMPAT_2_7
 do_autotools_build src/libpng/libpng14 LIB_BINCOMPAT_2_7
 do_autotools_build src/libpng/libpng15 LIB_BINCOMPAT_2_7
-sudo rm -f {${DESTDIR}${PREFIX},${PREFIX}}/bin/libpng*-config
-sudo rm -f {${DESTDIR}${PREFIX},${PREFIX}}/lib/libpng1?.dylib
-sudo rm -f {${DESTDIR}${PREFIX},${PREFIX}}/lib/libpng12.0.*.dylib
-sudo rm -f {${DESTDIR}${PREFIX},${PREFIX}}/lib/libpng.3.*.0.dylib
 
-do_autotools_build src/libpng/libpng16 LIB
+# Cleanup earlier libpng if we're installing the latest version
+if selected src/libpng/libpng16 ; then
+    sudo rm -f {${DESTDIR}${PREFIX},${PREFIX}}/bin/libpng*-config
+    sudo rm -f {${DESTDIR}${PREFIX},${PREFIX}}/lib/libpng1?.dylib
+    sudo rm -f {${DESTDIR}${PREFIX},${PREFIX}}/lib/libpng12.0.*.dylib
+    sudo rm -f {${DESTDIR}${PREFIX},${PREFIX}}/lib/libpng.3.*.0.dylib
+
+    do_autotools_build src/libpng/libpng16 LIB
+fi
 
 do_cmake_build src/epoll-shim EXEC
 
@@ -1024,10 +1202,13 @@ do_autotools_build src/xorg/lib/libSM LIB
 # Bincompat
 do_autotools_build src/xorg/lib/libXt-flatnamespace LIB_BINCOMPAT_2_7
 do_autotools_build src/xorg/lib/libXt7-stub LIB_BINCOMPAT_2_7
-sudo install -o root -g wheel -m 0755 -d ${DESTDIR}${PREFIX}/lib/flat_namespace
-sudo mv ${DESTDIR}${PREFIX}/lib/libXt.6.dylib ${DESTDIR}${PREFIX}/lib/flat_namespace
-sudo install -o root -g wheel -m 0755 -d ${PREFIX}/lib/flat_namespace
-sudo mv ${PREFIX}/lib/libXt.6.dylib ${PREFIX}/lib/flat_namespace
+# Both bincompat builds install libXt.6.dylib.  Select libXt-flatnamespace and libXt7-stub together.
+if selected src/xorg/lib/libXt7-stub ; then
+    sudo install -o root -g wheel -m 0755 -d ${DESTDIR}${PREFIX}/lib/flat_namespace
+    sudo mv ${DESTDIR}${PREFIX}/lib/libXt.6.dylib ${DESTDIR}${PREFIX}/lib/flat_namespace
+    sudo install -o root -g wheel -m 0755 -d ${PREFIX}/lib/flat_namespace
+    sudo mv ${PREFIX}/lib/libXt.6.dylib ${PREFIX}/lib/flat_namespace
+fi
 
 do_autotools_build src/xorg/lib/libXt LIB
 do_autotools_build src/xorg/lib/libXmu LIB
@@ -1201,14 +1382,16 @@ do_cmake_build src/vulkan/Vulkan-Loader VULKAN
 
 # Libraries that Mesa links into its precompiled shader compilers for KosmicKrisp.  They are build support only and
 # install into their own prefix, which do_removals() drops from the package.
-do_cmake_build src/vulkan/SPIRV-Tools KOSMICKRISP
-do_cmake_build src/vulkan/SPIRV-LLVM-Translator KOSMICKRISP
+if [ "${SKIP_KK}" != "YES" -a -z "${KK_TARBALL_IN}" ] ; then
+    do_cmake_build src/vulkan/SPIRV-Tools KOSMICKRISP
+    do_cmake_build src/vulkan/SPIRV-LLVM-Translator KOSMICKRISP
+fi
 
 do_meson_build src/mesa/mesa LIB
 
-# The KosmicKrisp Vulkan driver is a separate arm64-only build of Mesa, because it needs the macOS 26 deployment target.
-# Zink finds it through the ICD manifest in ${PREFIX}/share/vulkan/icd.d.
-do_meson_build src/mesa/mesa KOSMICKRISP kosmickrisp
+# The KosmicKrisp Vulkan driver is a separate arm64-only build of Mesa, because it needs the macOS 26 deployment target
+# and SDK.  Zink finds it through the ICD manifest in ${PREFIX}/share/vulkan/icd.d.
+do_kosmickrisp
 do_meson_build src/mesa/glu LIB
 do_cmake_build src/freeglut LIB
 
@@ -1227,10 +1410,12 @@ do_autotools_build src/xorg/driver/xf86-video-nested EXEC
 do_meson_build src/xquartz/xserver EXEC
 
 # We want X to be Xquartz by default
-sudo rm -f ${DESTDIR}${PREFIX}/bin/X
-sudo ln -s Xquartz ${DESTDIR}${PREFIX}/bin/X
-sudo rm -f ${PREFIX}/bin/X
-sudo ln -s Xquartz ${PREFIX}/bin/X
+if selected src/xquartz/xserver ; then
+    sudo rm -f ${DESTDIR}${PREFIX}/bin/X
+    sudo ln -s Xquartz ${DESTDIR}${PREFIX}/bin/X
+    sudo rm -f ${PREFIX}/bin/X
+    sudo ln -s Xquartz ${PREFIX}/bin/X
+fi
 
 # Test programs.  These install into ${DEMOS_PREFIX} and are not shipped.
 do_meson_build src/xorg/app/xdriinfo EXEC "" ${DEMOS_PREFIX}
@@ -1244,16 +1429,24 @@ do_meson_build src/xorg/test/xtsttopng EXEC "" ${DEMOS_PREFIX}
 do_meson_build src/mesa/demos EXEC "" ${DEMOS_PREFIX}
 
 # glxinfo and glxgears ship in ${PREFIX}/bin.  The rest of the demos stay in ${DEMOS_PREFIX}.
-for prog in glxinfo glxgears ; do
-    sudo install -o root -g wheel -m 0755 -d ${DESTDIR}${PREFIX}/bin
-    sudo install -o root -g wheel -m 0755 ${DESTDIR}${DEMOS_PREFIX}/bin/${prog} ${DESTDIR}${PREFIX}/bin
-    sudo install -o root -g wheel -m 0755 -d ${PREFIX}/bin
-    sudo install -o root -g wheel -m 0755 ${DESTDIR}${DEMOS_PREFIX}/bin/${prog} ${PREFIX}/bin
-done
+if selected src/mesa/demos ; then
+    for prog in glxinfo glxgears ; do
+        sudo install -o root -g wheel -m 0755 -d ${DESTDIR}${PREFIX}/bin
+        sudo install -o root -g wheel -m 0755 ${DESTDIR}${DEMOS_PREFIX}/bin/${prog} ${DESTDIR}${PREFIX}/bin
+        sudo install -o root -g wheel -m 0755 -d ${PREFIX}/bin
+        sudo install -o root -g wheel -m 0755 ${DESTDIR}${DEMOS_PREFIX}/bin/${prog} ${PREFIX}/bin
+    done
+fi
 
 do_removals
 
 do_checks
+
+if [ "${SHIP}" != "YES" ] ; then
+    set +x
+    echo "Stopping before strip and signing, because --ship was not given."
+    exit 0
+fi
 
 do_strip_sign_dsyms
 do_sym_tarball
@@ -1261,23 +1454,6 @@ do_pkg
 
 set +x
 
-if ! has i386 ${ARCHS_LIB} ; then
-    echo "Skipping notarization and distribution due to lack of i386 SDK"
-    exit 0
-fi
-
-/bin/echo -n "Proceed with notarization? (enter \"YES\" to notarize) "
-read MAYBE
-if [ "${MAYBE}" != "YES" ] ; then
-    exit 0
-fi
-
 do_notarize
-
-/bin/echo -n "Proceed with distribution? (enter \"YES\" to distribute) "
-read MAYBE
-if [ "${MAYBE}" != "YES" ] ; then
-    exit 0
-fi
 
 do_dist
