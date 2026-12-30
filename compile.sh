@@ -1099,8 +1099,13 @@ if [ ! -f submodules.initialized ] ; then
 fi
 
 # Install our base configs and other misc content
-sudo ditto ${BASE_DIR}/base ${DESTDIR}
-sudo ditto ${BASE_DIR}/base /
+# The checkout is owned by the user who ran git, so stage a root:wheel copy to install from.
+BASE_STAGE=$(mktemp -d "${TMPDIR:-/tmp}/xquartz-base.XXXXXX") || die "Failed to create staging directory"
+sudo ditto "${BASE_DIR}/base" "${BASE_STAGE}" || die "Failed to stage base content"
+sudo chown -R root:wheel "${BASE_STAGE}" || die "Failed to set ownership of base content"
+sudo ditto "${BASE_STAGE}" "${DESTDIR}" || die "Failed to install base content to DESTDIR"
+sudo ditto "${BASE_STAGE}" / || die "Failed to install base content"
+sudo rm -rf "${BASE_STAGE}"
 
 if [ -n "${SANITIZER_CONFIGS}" ] ; then
     sudo install -o root -g wheel -m 0755 -d ${DESTDIR}${SANITIZER_LIB_DIR}
