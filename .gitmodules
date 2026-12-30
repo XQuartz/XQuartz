@@ -640,3 +640,6 @@
 [submodule "src/xorg/app/xdriinfo"]
 	path = src/xorg/app/xdriinfo
 	url = https://gitlab.freedesktop.org/xorg/app/xdriinfo.git
+[submodule "src/XQuartzInit"]
+	path = src/XQuartzInit
+	url = https://github.com/XQuartz/XQuartzInit.git

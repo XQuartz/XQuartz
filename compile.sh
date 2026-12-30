@@ -1422,6 +1422,8 @@ if selected src/xquartz/xserver ; then
     sudo ln -s Xquartz ${PREFIX}/bin/X
 fi
 
+do_meson_build src/XQuartzInit EXEC
+
 # Test programs.  These install into ${DEMOS_PREFIX} and are not shipped.
 do_meson_build src/xorg/app/xdriinfo EXEC "" ${DEMOS_PREFIX}
 do_meson_build src/xorg/test/rendercheck EXEC "" ${DEMOS_PREFIX}

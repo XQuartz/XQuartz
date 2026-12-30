@@ -1,0 +1,2 @@
+-Dbundle-id-prefix=${IDENTIFIER_PREFIX} \
+-Dlaunchagents-xserver=${PREFIX}/bin/Xquartz
